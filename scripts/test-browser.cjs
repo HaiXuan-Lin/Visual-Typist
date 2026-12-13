@@ -135,6 +135,34 @@ const path = require('node:path');
       assert.ok(Math.abs(drawn.slash + drawn.em / 4 - (drawn.left + drawn.right) / 2) < .05 * drawn.em, latex + ': centered');
       assert.ok(drawn.after - drawn.right < .2 * drawn.em, latex + ': width');
     }
+    // \epsilon is a math italic lowercase Greek letter, like \varepsilon.
+    await set('\\epsilon\\varepsilon');
+    assert.deepEqual(await page.evaluate(() => [...document.querySelector('math-field').shadowRoot.querySelectorAll('.lcGreek')]
+      .map(span => [span.textContent, getComputedStyle(span).fontFamily, getComputedStyle(span).fontStyle])),
+      [['ϵ', 'KaTeX_Math', 'italic'], ['ε', 'KaTeX_Math', 'italic']]);
+    // A bracket typed over a selection across lines (or after ⌘A) takes the selection inside, its
+    // lines as the rows of the brackets' slot, as in AxMath; Shift+→ leaves a line only at its edge.
+    const caretAt = async (line, offset) => { await page.evaluate(([l, o]) => {
+      const field = document.querySelectorAll('#field-host math-field')[l]; field.focus(); field.position = o; }, [line, offset]);
+      await page.waitForTimeout(150); };
+    const press = async (key, times = 1) => { for (let i = 0; i < times; i += 1) { await page.keyboard.press(key); await page.waitForTimeout(40); } };
+    for (const [latex, [line, offset], keys, bracket, expected] of [
+      ['a+b', [0, 3], [['Meta+a']], '(', '\\left(a+b\\right)'],
+      ['a=b\n\\\\\nc=d', [1, 3], [['Meta+a']], '[', '\\left[\\begin{array}{c}a=b\\\\c=d\\end{array}\\right]'],
+      ['x+a=b\n\\\\\nc=d+y', [0, 2], [['Shift+ArrowRight', 7]], '(', 'x+\\left(\\begin{array}{c}a=b\\\\c=d\\end{array}\\right)+y'],
+      ['p\n\\\\\nq\n\\\\\nr+s', [0, 0], [['Shift+ArrowRight', 2], ['Shift+ArrowDown'], ['Shift+ArrowRight']], ')',
+        '\\left(\\begin{array}{c}p\\\\q\\\\r\\end{array}\\right)+s'],
+      ['a\n\\\\\nb+c', [0, 1], [['Shift+ArrowRight', 2]], '{', 'a\\left\\{b\\right\\}+c'],
+    ]) {
+      await set(latex); await caretAt(line, offset);
+      for (const [key, times] of keys) await press(key, times);
+      await page.keyboard.type(bracket); await page.waitForTimeout(300);
+      assert.equal(await state(), expected, latex);
+      await page.evaluate(() => vt.command('undo')); await page.waitForTimeout(200);
+      assert.equal(await state(), latex, latex + ': undo');
+    }
+    await set('a+b'); await caretAt(0, 3); await press('Meta+a'); await page.keyboard.type('(c'); await page.waitForTimeout(300);
+    assert.equal(await state(), '\\left(a+b\\right)c'); // The caret is after the brackets.
     // Download a real standalone document through the same UI used in the browser edition.
     await set(samples.join('\n'));
     await page.locator('#export-button').click();
@@ -149,6 +177,6 @@ const path = require('node:path');
     const svg = fs.readFileSync(path.join(out,'physics-2.svg'));
     await page.setContent('<body style="padding:40px;background:white"><img width="800" src="data:image/svg+xml;base64,'+svg.toString('base64')+'"></body>');
     await page.screenshot({path:path.join(out,'slashed-export.png')});
-    console.log('Browser checks passed: matrices, limits, cancellation, Tab, undo/redo, Wick/slashed editing, SVG/MathML and LaTeX download. Artifacts: ' + out);
+    console.log('Browser checks passed: matrices, limits, cancellation, Tab, undo/redo, Wick/slashed editing, Greek italics, brackets over selections, SVG/MathML and LaTeX download. Artifacts: ' + out);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -2244,6 +2244,31 @@
     return true;
   }
 
+  /**
+   * A bracket key typed over a selection across lines, or after ⌘A, as in AxMath: the selection
+   * goes inside one pair of brackets, its lines becoming the rows of the brackets' slot, and what
+   * is before and after it in its first and last lines stays around the brackets, on one line.
+   * A selection that starts at a line's end (or ends at a line's start) holds only the line break
+   * there, which makes no empty row.
+   */
+  function bracketSpan(key) {
+    const [open, close] = BRACKETS[key];
+    const { from, to } = span;
+    const rows = [];
+    for (let index = from.line; index <= to.line; index += 1) {
+      const field = lines[index];
+      const start = index === from.line ? from.offset : 0;
+      const end = index === to.line ? to.offset : field.lastOffset;
+      rows.push(lineLatex(field, start, end).trim());
+    }
+    if (rows.length > 1 && !rows[0]) rows.shift();
+    if (rows.length > 1 && !rows.at(-1)) rows.pop();
+    const slot = rows.length > 1
+      ? `\\begin{array}{c}${rows.map(row => row || '\\placeholder{}').join('\\\\')}\\end{array}`
+      : rows[0] || '\\placeholder{}';
+    replaceSpan(`\\left${open}${slot}\\right${close}`);
+  }
+
   /** Handles the keys whose behavior follows classic equation editors. Returns true if handled. */
   function handleEditingKey(event, key) {
     const model = fieldModel();
@@ -3865,6 +3890,12 @@
         event.preventDefault();
         event.stopImmediatePropagation();
         replaceSpan('');
+        return;
+      }
+      if (plain && BRACKETS[event.key] && !composing && fieldModel()?.mode !== 'text') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        bracketSpan(event.key); // The selection goes inside the brackets.
         return;
       }
       if (plain && event.key.length === 1 && event.key !== '\\') {

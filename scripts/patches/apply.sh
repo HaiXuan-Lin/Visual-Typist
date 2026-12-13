@@ -7,6 +7,6 @@
 # PYTHON chooses the interpreter (default: python3).
 set -eu
 PATCHES=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-for fix in boldsymbol scripts accents arrows clicks delims extensions; do
+for fix in boldsymbol scripts accents arrows clicks delims greek extensions; do
   "${PYTHON:-python3}" "$PATCHES/mathlive-$fix.py" "$1"
 done
