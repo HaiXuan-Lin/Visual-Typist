@@ -1,4 +1,7 @@
-# Visual Typist
+<h1 align="center">
+  <img src="Resources/AppIcon.svg" alt="" width="128"><br>
+  Visual Typist
+</h1>
 
 Visual Typist is a visual LaTeX equation editor for macOS on Apple Silicon. You type math in a WYSIWYG canvas, with structures, slots and keyboard shortcuts like a classic equation editor, and the LaTeX code is always one keystroke away. It was inspired by earlier editors such as [MathType](https://www.wiris.com/en/mathtype/), [AxMath](https://www.axsoft.co/) and [VisualTeX](https://github.com/paulhe666/visualtex).
 

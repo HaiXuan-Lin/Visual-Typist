@@ -948,18 +948,36 @@
     }
     .ML__focused .vt-slot.vt-slot-active { background-image: linear-gradient(var(--vt-slot-active), var(--vt-slot-active)) !important; }
     .vt-slot-selected .ML__selection { display: none !important; }
-    /* Outside a slot the caret extends above and below its block; inside, only the short
-       slot caret below is shown. Both scale with the local font size, including scripts. */
-    .ML__caret::after { height: 1em; bottom: -.15em; transform: scaleY(1.25); transform-origin: center; }
-    /* A filled slot is still inside its structure. Keep its caret at the body's height,
-       below an overline, instead of extending it through the decoration like an outer caret. */
-    .vt-inside-structure .ML__caret::after { height: .58em; bottom: -.02em; left: -.08em; transform: none; }
-    /* Right after a structure the caret stands at its edge: moved right, it would cover what follows
-       (∫, a closing bracket or ⟩). Outside every structure it is already taller than in a slot; inside
-       another structure it is a little taller than at the end of a slot at the same place
-       (\left(\overline{x}|\right) against \left(\overline{x|}\right)). Scaling changes only the drawing. */
-    .vt-inside-structure.vt-after-structure .ML__caret::after { left: -.045em; transform: scaleY(1.3); }
+    /* The caret spans its row, as AxMath's: from the row's top to its bottom as laid out, in em of
+       the row's size (--vt-row-height above the baseline, --vt-row-depth below it; see drawCaret), so
+       after \frac{}{} or ∫ it is as tall as they are. It is drawn out of the flow from MathLive's mark,
+       an empty box on the baseline, so that its size moves nothing. It is at least as tall as for a
+       row of letters: outside every structure it extends above and below them; inside one it stays
+       below an overline instead of extending through the decoration. The sizes scale with the local
+       font size, including scripts. (MathLive's own rules come later: two classes take precedence.) */
+    .ML__caret, .ML__text-caret { display: inline-block; position: relative; }
+    .ML__content .ML__caret::after, .ML__content .ML__text-caret::after {
+      --vt-above: max(.805em, var(--vt-row-height, 0em));
+      --vt-below: max(.145em, var(--vt-row-depth, 0em));
+      position: absolute; left: -.045em; bottom: calc(-1 * var(--vt-below)); height: calc(var(--vt-above) + var(--vt-below));
+      animation: vt-caret-blink 1.05s step-end infinite;
+    }
+    .vt-inside-structure .ML__caret::after, .vt-inside-structure .ML__text-caret::after {
+      --vt-above: max(.56em, var(--vt-row-height, 0em));
+      --vt-below: max(.1em, var(--vt-row-depth, 0em));
+    }
+    /* In a slot the caret stands a little left, clear of the last character. Right after a structure it
+       stands at the structure's edge: moved right, it would cover what follows (∫, a closing bracket or ⟩). */
+    .vt-inside-structure .ML__caret::after { left: -.08em; }
+    .vt-inside-structure.vt-after-structure .ML__caret::after { left: -.045em; }
     .vt-slot-selected .ML__caret::after { display: none; }
+    /* The lower caret along the bottom of the caret's row (see drawCaret), blinking with the caret. */
+    .vt-caret-row {
+      position: absolute; pointer-events: none; visibility: hidden;
+      height: max(1px, .04em); background: var(--vt-caret);
+      animation: vt-caret-blink 1.05s step-end infinite;
+    }
+    .ML__focused .vt-caret-row { visibility: visible; }
     .vt-match { background: var(--bracket-match); border-radius: 2px; }
     /* A selection with scripts is drawn by us (see drawScriptSelection), MathLive's being too large. */
     .vt-own-selection .ML__selection { display: none !important; }
@@ -971,9 +989,12 @@
     .vt-slot-active { position: relative; }
     .ML__focused .vt-slot-active::after {
       content: ''; position: absolute; left: 14%; top: 8%; bottom: 8%; width: max(1.5px, .055em);
-      background: var(--vt-caret); animation: vt-caret-blink 1.06s steps(1) infinite;
+      background: var(--vt-caret); animation: vt-caret-blink 1.06s step-end infinite;
     }
-    @keyframes vt-caret-blink { 50% { opacity: 0; } }
+    /* Carets blink by hiding, not by fading as MathLive's do: WebKit draws an element whose opacity is
+       animated in a layer of its own, and what touches it in a layer cut to its box, so the hook of an
+       ∫ just after the caret at the start of a line, which reaches past the ∫'s box, was cut off. */
+    @keyframes vt-caret-blink { 50% { visibility: hidden; } }
       /* Text is shaded only while the caret types text in it (see markTextMode). */
     .ML__container:not(.vt-text-mode) .ML__text { background: transparent !important; }
   `;
@@ -1026,6 +1047,73 @@
       mark.style.cssText = `left:${left - origin.left}px;top:${top - origin.top}px;width:${right - left}px;height:${bottom - top}px`;
       content.append(mark);
     }
+  }
+
+  /**
+   * The row holding the caret, where AxMath draws its two-dimensional caret: `metrics`, its height and
+   * depth as laid out (see measureRows), and `atoms`, those the lower caret underlines. A row is a slot
+   * (an integrand, a numerator, a script, a cell, the part between two \middle bars) or, at top level,
+   * the whole line. As in AxMath there is no lower caret at the start of a row. With a selection, or in
+   * an empty slot (its placeholder is selected), there is no caret at all.
+   */
+  function caretRow(model) {
+    if (!model?.selectionIsCollapsed) return null;
+    const here = model.at(model.position);
+    if (!here?.parent) return null;
+    const metrics = rowMetrics.get(branchAtoms(here.parent, here.parentBranch)[0]);
+    const atStart = here.type === 'first' || isMiddle(here);
+    return { metrics, atoms: atStart ? [] : segmentAt(here).atoms };
+  }
+
+  /**
+   * AxMath's two-dimensional caret: the caret spans its row from top to bottom (after \frac{}{} it is
+   * as tall as the fraction), and a line along the row's bottom, as wide as the row, blinks with it.
+   * The line tells apart places the caret alone does not, such as \int{f(x)\,dx|} (at the end of the
+   * integrand: the line is under f(x)dx) and \int{f(x)\,dx}| (after the integral: under the whole
+   * line, ∫ included).
+   */
+  function drawCaret(field) {
+    const content = field.shadowRoot?.querySelector('.ML__content');
+    const caret = content?.querySelector('.ML__caret, .ML__text-caret');
+    const row = caret ? caretRow(fieldModel(field)) : null;
+    const em = value => `${Math.round(value * 1000) / 1000}em`;
+    if (row?.metrics) {
+      caret.style.setProperty('--vt-row-height', em(row.metrics.height));
+      caret.style.setProperty('--vt-row-depth', em(row.metrics.depth));
+    }
+    const ids = new Set();
+    if (row && !content.closest('.ML__container')?.classList.contains('vt-all-selected')) {
+      for (const atom of row.atoms) {
+        for (const part of [atom, ...(atom.children ?? [])]) if (part.type !== 'first' && part.id) ids.add(String(part.id));
+      }
+    }
+    let left = Infinity, right = -Infinity;
+    if (ids.size) {
+      for (const element of content.querySelectorAll('[data-atom-id]')) {
+        if (!ids.has(element.dataset.atomId)) continue;
+        const box = element.getBoundingClientRect();
+        if (!box.width || !box.height) continue;
+        left = Math.min(left, box.left); right = Math.max(right, box.right);
+      }
+    }
+    let mark = content?.querySelector(':scope > .vt-caret-row');
+    if (left === Infinity) { mark?.remove(); return; }
+    if (!mark) {
+      mark = document.createElement('span');
+      mark.className = 'vt-caret-row';
+      content.append(mark);
+      // In step with the caret, also when the caret was drawn before the line.
+      const caretBlink = caret.getAnimations?.({ subtree: true }).find(animation => animation.animationName === 'vt-caret-blink');
+      const blink = mark.getAnimations?.()[0];
+      if (blink && caretBlink?.startTime != null) blink.startTime = caretBlink.startTime;
+    }
+    // At the caret's foot, the row's bottom: MathLive's mark is on the baseline, the caret below it.
+    const bottom = caret.getBoundingClientRect().bottom - parseFloat(getComputedStyle(caret, '::after').bottom);
+    // In em, which zooming (a new font size, drawn without MathLive drawing again) keeps in place.
+    const origin = content.getBoundingClientRect();
+    const size = parseFloat(getComputedStyle(content).fontSize);
+    const at = value => em(value / size);
+    mark.style.cssText = `left:${at(left - origin.left)};top:${at(bottom - origin.top)};width:${at(right - left)}`;
   }
 
   /** Marks placeholder glyphs and the caret outside a structure for the stylesheet above. */
@@ -1097,14 +1185,16 @@
       const style = document.createElement('style');
       style.textContent = FIELD_CSS;
       field.shadowRoot.append(style);
+      // Not again for our own selection boxes and lower caret (they are added to the content).
+      const own = node => node.classList?.contains('vt-selection') || node.classList?.contains('vt-caret-row');
       new MutationObserver(records => {
         tagSlots(field);
         markFences(field);
         scheduleAlignment();
-        // Not again for our own selection boxes (they are added to the content).
-        if (records.some(record => ![...record.addedNodes, ...record.removedNodes].every(node => node.classList?.contains('vt-selection')) ||
-            (record.type === 'attributes' && !record.target.classList?.contains('vt-selection')))) {
+        if (records.some(record => ![...record.addedNodes, ...record.removedNodes].every(own) ||
+            (record.type === 'attributes' && !own(record.target)))) {
           drawScriptSelection(field);
+          drawCaret(field);
         }
       })
         .observe(field.shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
@@ -1292,6 +1382,28 @@
       } finally {
         rows = outer;
       }
+    };
+  }
+
+  /**
+   * Notes the height and depth of every row as laid out, for the caret, which spans its row (see
+   * drawCaret). MathLive lays out a row (the atoms of a slot, or of a whole line, led by their 'first'
+   * atom) as one box; its size before scaling is in em of the row's own size, as the caret drawn in it
+   * measures. Installed after steadyFractions, to see the rows of fractions as they make them.
+   */
+  const rowMetrics = new WeakMap(); // A row's first atom → { height, depth }.
+  function measureRows() {
+    const Atom = fieldModel(scratchField)?.root.body[0]?.constructor;
+    if (typeof Atom?.createBox !== 'function') return;
+    const createBox = Atom.createBox;
+    Atom.createBox = function (...args) {
+      const box = createBox.apply(this, args);
+      const [, atoms] = args;
+      if (box && Array.isArray(atoms) && atoms[0]?.type === 'first') {
+        const scale = box.scale || 1;
+        rowMetrics.set(atoms[0], { height: box.height / scale, depth: box.depth / scale });
+      }
+      return box;
     };
   }
 
@@ -4122,6 +4234,7 @@
     centerArrays();
     drawCancels();
     steadyFractions();
+    measureRows();
     mathfield = await insertLine(0);
     resetHistory();
 
@@ -4498,6 +4611,9 @@
   canvas.addEventListener('pointerdown', () => { pointerHeld = true; }, { capture: true });
   for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { pointerHeld = false; }, { capture: true });
   window.addEventListener('blur', () => { pointerHeld = false; });
+  // A font that arrives after a line is drawn (KaTeX's larger sizes load when first used, as for ∫)
+  // moves the glyphs without MathLive drawing the line again: the lower caret follows them.
+  document.fonts?.addEventListener?.('loadingdone', () => lines.forEach(drawCaret));
 
   // A swipe over a line scrolls the canvas, not the line (MathLive would scroll a line that overflows).
   // A pinch zooms the canvas: in WebKit (the app, Safari) it comes as gesture events, elsewhere as

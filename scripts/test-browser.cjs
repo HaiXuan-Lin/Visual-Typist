@@ -163,6 +163,69 @@ const path = require('node:path');
     }
     await set('a+b'); await caretAt(0, 3); await press('Meta+a'); await page.keyboard.type('(c'); await page.waitForTimeout(300);
     assert.equal(await state(), '\\left(a+b\\right)c'); // The caret is after the brackets.
+    // AxMath's lower caret: a line along the bottom of the caret's row, as wide as the row, which
+    // tells the end of the integrand from the place after the integral. None at the start of a row,
+    // in an empty slot or without focus; it blinks with the caret.
+    const lowerCaret = () => page.evaluate(() => {
+      const root = document.querySelector('#field-host math-field').shadowRoot;
+      const mark = root.querySelector('.vt-caret-row');
+      if (!mark || getComputedStyle(mark).visibility !== 'visible') return null;
+      const glyph = text => [...root.querySelectorAll('.ML__content span')] // The last one of its text.
+        .filter(span => !span.children.length && span.textContent === text).at(-1)?.getBoundingClientRect();
+      const blink = element => element?.getAnimations({ subtree: true }).find(a => a.animationName === 'vt-caret-blink')?.startTime;
+      const box = mark.getBoundingClientRect();
+      return { left: box.left, right: box.right, top: box.top, integral: glyph('∫'), f: glyph('f'), x: glyph('x'),
+        inStep: blink(mark) === blink(root.querySelector('.ML__caret')),
+        em: parseFloat(getComputedStyle(root.querySelector('.ML__content')).fontSize) };
+    });
+    await set('\\int{f\\left(x\\right)\\mathrm{d}x}');
+    await caretAt(0, 9); // After the integral: the whole line.
+    let lower = await lowerCaret();
+    assert.ok(lower && lower.inStep, 'lower caret after the integral');
+    assert.ok(Math.abs(lower.left - lower.integral.left) < 2 && lower.top >= lower.integral.bottom - 1, 'lower caret under the line');
+    await caretAt(0, 8); // At the end of the integrand: the integrand only.
+    lower = await lowerCaret();
+    assert.ok(lower && lower.inStep, 'lower caret in the integrand');
+    assert.ok(Math.abs(lower.left - lower.f.left) < 2 && lower.left > lower.integral.right && lower.top < lower.integral.bottom - .2 * lower.em,
+      'lower caret under the integrand');
+    assert.ok(lower.right >= lower.x.right - 2 && lower.right - lower.x.right < .1 * lower.em, 'lower caret as wide as the integrand');
+    await caretAt(0, 0);
+    assert.equal(await lowerCaret(), null, 'no lower caret at the start of a row');
+    await set('\\frac{a}{\\placeholder{}}'); await caretAt(0, 4);
+    assert.equal(await page.evaluate(() => document.querySelector('#field-host math-field')._mathfield.model.selectionIsPlaceholder), true);
+    assert.equal(await lowerCaret(), null, 'no lower caret in an empty slot');
+    await set('x^{2}+y'); await caretAt(0, 3);
+    await page.evaluate(() => document.activeElement.blur()); await page.waitForTimeout(100);
+    assert.equal(await lowerCaret(), null, 'no lower caret without focus');
+    // The caret spans its row, as in AxMath: after a fraction it is as tall as the fraction, in a row
+    // of letters as tall as before; the lower caret is at its foot.
+    const caretBar = () => page.evaluate(() => {
+      const root = document.querySelector('#field-host math-field').shadowRoot;
+      const caret = root.querySelector('.ML__caret'), after = getComputedStyle(caret, '::after');
+      const bottom = caret.getBoundingClientRect().bottom - parseFloat(after.bottom); // The mark is on the baseline.
+      const glyph = text => [...root.querySelectorAll('.ML__content span')]
+        .filter(span => !span.children.length && span.textContent === text).at(-1)?.getBoundingClientRect();
+      const mark = root.querySelector('.vt-caret-row')?.getBoundingClientRect();
+      return { top: bottom - parseFloat(after.height), bottom, baseline: caret.getBoundingClientRect().bottom, line: mark?.top,
+        a: glyph('a'), b: glyph('b'), em: parseFloat(getComputedStyle(caret).fontSize) };
+    });
+    await set('x=\\frac{a}{b}'); await caretAt(0, 7); // After the fraction.
+    let bar = await caretBar();
+    assert.ok(bar.top <= bar.a.top + .1 * bar.em && bar.bottom >= bar.b.bottom - .1 * bar.em, 'caret as tall as the fraction');
+    assert.ok(Math.abs(bar.line - bar.bottom) < 1, 'lower caret at the foot of the caret');
+    await caretAt(0, 1); // After x, in the same row: as tall.
+    assert.ok(Math.abs((await caretBar()).top - bar.top) < 1, 'caret as tall as its row');
+    await set('a+b'); await caretAt(0, 3);
+    bar = await caretBar();
+    assert.ok(Math.abs(bar.baseline - bar.top - .805 * bar.em) < 1 && Math.abs(bar.bottom - bar.baseline - .145 * bar.em) < 1,
+      'caret in a row of letters as before');
+    // Carets blink by hiding: WebKit lays out an element whose opacity is animated in a layer of its
+    // own, and cut off the hook of an ∫ right after the caret at the start of a line.
+    assert.deepEqual(await page.evaluate(() => {
+      const root = document.querySelector('#field-host math-field').shadowRoot;
+      return [root.querySelector('.ML__caret'), root.querySelector('.vt-caret-row')].flatMap(element => element.getAnimations({ subtree: true }))
+        .flatMap(animation => animation.effect.getKeyframes()).filter(frame => 'opacity' in frame);
+    }), [], 'no caret fades');
     // Download a real standalone document through the same UI used in the browser edition.
     await set(samples.join('\n'));
     await page.locator('#export-button').click();
@@ -177,6 +240,6 @@ const path = require('node:path');
     const svg = fs.readFileSync(path.join(out,'physics-2.svg'));
     await page.setContent('<body style="padding:40px;background:white"><img width="800" src="data:image/svg+xml;base64,'+svg.toString('base64')+'"></body>');
     await page.screenshot({path:path.join(out,'slashed-export.png')});
-    console.log('Browser checks passed: matrices, limits, cancellation, Tab, undo/redo, Wick/slashed editing, Greek italics, brackets over selections, SVG/MathML and LaTeX download. Artifacts: ' + out);
+    console.log('Browser checks passed: matrices, limits, cancellation, Tab, undo/redo, Wick/slashed editing, Greek italics, brackets over selections, the lower caret, SVG/MathML and LaTeX download. Artifacts: ' + out);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
