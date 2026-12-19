@@ -44,18 +44,14 @@ final class EditorBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let contentController = WKUserContentController()
-        // User shortcut overrides are available before any page script runs.
-        contentController.addUserScript(WKUserScript(
-            source: "window.VT_USER_SHORTCUTS = \(shortcuts.overridesJSON());",
-            injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // So is the theme chosen with the toolbar's theme button (none: follow the system).
+        // Before any page script runs: the user's shortcuts, the theme chosen with the toolbar's button
+        // (null: the system's) and the command candidates chosen before.
         let theme = Theme.chosen.map { "\"\($0)\"" } ?? "null"
-        contentController.addUserScript(WKUserScript(
-            source: "window.VT_THEME = \(theme);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // And the command candidates chosen before, which come first again.
-        contentController.addUserScript(WKUserScript(
-            source: "window.VT_CANDIDATE_MEMORY = \(CandidateMemory.json);",
-            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        contentController.addUserScript(WKUserScript(source: """
+            window.VT_USER_SHORTCUTS = \(shortcuts.overridesJSON());
+            window.VT_THEME = \(theme);
+            window.VT_CANDIDATE_MEMORY = \(CandidateMemory.json);
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController = contentController
         webView = EditorWebView(frame: .zero, configuration: configuration)
         self.shortcuts = shortcuts
@@ -73,25 +69,15 @@ final class EditorBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 done()
             }
         }
-        // Every open window shows the theme chosen in any of them.
-        NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let mode = Theme.chosen else { return }
-                self.evaluate("window.vt.setTheme(mode)", ["mode": mode])
-            }
+        // Every open window follows the theme, candidates and shortcuts chosen in any of them.
+        observe(Theme.didChange) { bridge in
+            if let mode = Theme.chosen { bridge.evaluate("window.vt.setTheme(mode)", ["mode": mode]) }
         }
-        // A candidate chosen in one window comes first in the others too.
-        NotificationCenter.default.addObserver(forName: CandidateMemory.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.evaluate("window.vt?.setCandidateMemory(memory)", ["memory": CandidateMemory.json])
-            }
+        observe(CandidateMemory.didChange) {
+            $0.evaluate("window.vt?.setCandidateMemory(memory)", ["memory": CandidateMemory.json])
         }
-        // Keep every open window's shortcuts in sync with edits made in any of them.
-        NotificationCenter.default.addObserver(forName: ShortcutStore.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.evaluate("window.vt.setShortcutOverrides(overrides)", ["overrides": self.shortcuts.overrides])
-            }
+        observe(ShortcutStore.didChange) {
+            $0.evaluate("window.vt.setShortcutOverrides(overrides)", ["overrides": $0.shortcuts.overrides])
         }
 
         guard let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")
@@ -102,6 +88,12 @@ final class EditorBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     private let shortcuts: ShortcutStore
+
+    private func observe(_ name: Notification.Name, _ update: @escaping @MainActor (EditorBridge) -> Void) {
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let self { update(self) } }
+        }
+    }
 
     // MARK: Messages from the page
 

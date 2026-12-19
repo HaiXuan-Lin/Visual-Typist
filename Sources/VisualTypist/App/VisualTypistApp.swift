@@ -15,8 +15,10 @@ struct VisualTypistApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A closed window stays in the list (SwiftUI keeps it): its changes were settled when it closed,
+        // so closing the last window, which quits, does not ask about them again.
         for window in sender.windows {
-            if let guardian = window.delegate as? WindowGuard, !guardian.session.confirmDiscardingChanges() {
+            if let guardian = window.delegate as? WindowGuard, !guardian.isClosed, !guardian.session.confirmDiscardingChanges() {
                 return .terminateCancel
             }
         }
@@ -95,6 +97,7 @@ private final class GuardInstaller: NSView {
 final class WindowGuard: NSObject, NSWindowDelegate {
     let session: EquationSession
     weak var original: NSWindowDelegate?
+    private(set) var isClosed = false
 
     init(session: EquationSession) { self.session = session }
 
@@ -110,6 +113,11 @@ final class WindowGuard: NSObject, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         session.confirmDiscardingChanges() && (original?.windowShouldClose?(sender) ?? true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isClosed = true
+        original?.windowWillClose?(notification)
     }
 
     override func responds(to selector: Selector!) -> Bool {

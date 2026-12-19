@@ -19,7 +19,7 @@ set -euo pipefail
 readonly APP_NAME="Visual Typist"
 readonly EXECUTABLE="VisualTypist"
 readonly BUNDLE_ID="io.github.visualtypist.VisualTypist"
-readonly VERSION="1.16.0"
+readonly VERSION="1.17.0"
 readonly MIN_MACOS="14.0"
 readonly MIN_SDK="14.0"
 readonly MIN_SWIFT="6.0"
@@ -118,7 +118,7 @@ check_platform() {
   if [[ -n "$free_mb" && "$free_mb" -lt "$MIN_FREE_MB" ]]; then
     die "Only ${free_mb} MB free on this disk; building needs about ${MIN_FREE_MB} MB. Free some space and try again."
   fi
-  ok "${free_mb} MB free on disk"
+  if (( free_mb >= 10240 )); then ok "$((free_mb / 1024)) GB free on disk"; else ok "${free_mb} MB free on disk"; fi
 }
 
 install_command_line_tools() {
@@ -437,8 +437,10 @@ build_app() {
   write_info_plist "$contents/Info.plist"
 
   step "Signing (ad hoc)"
-  "$CODESIGN" --force --sign - --timestamp=none "$staging/$APP_NAME.app"
-  "$CODESIGN" --verify --strict "$staging/$APP_NAME.app"
+  # The linker already signed the executable ad hoc: codesign's "replacing existing signature" is expected.
+  local output
+  output="$("$CODESIGN" --force --sign - --timestamp=none "$staging/$APP_NAME.app" 2>&1)" || die "Signing failed:\n$output"
+  output="$("$CODESIGN" --verify --strict "$staging/$APP_NAME.app" 2>&1)" || die "The signed app does not verify:\n$output"
 
   rm -rf "${OUT_DIR:?}/$APP_NAME.app"
   "$DITTO" "$staging/$APP_NAME.app" "$OUT_DIR/$APP_NAME.app"
@@ -470,6 +472,6 @@ if $install_after; then
   step "Installing"
   "$ROOT/install.sh" --open --app "$OUT_DIR/$APP_NAME.app"
 else
-  echo "Run it with:   open \"$OUT_DIR/$APP_NAME.app\""
-  echo "Install with:  $ROOT/install.sh   (or build and install in one go: ./build.sh --install)"
+  echo "Try it with:   open \"$OUT_DIR/$APP_NAME.app\""
+  echo "Install it:    \"$ROOT/install.sh\" --open   (or build and install in one go: ./build.sh --install)"
 fi

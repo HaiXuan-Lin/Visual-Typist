@@ -169,10 +169,9 @@ final class EquationSession {
         try? await bridge.call("return window.vt.selectionLatex()") as? String
     }
 
-    /// Copies the selection's LaTeX, or the whole document's when nothing is selected.
+    /// Copies the selection's LaTeX, or else the whole document's (raw text written as literal text).
     func copyLaTeX() {
         Task {
-            // The selection, or the whole document, with raw text written as literal text.
             let latex = (try? await bridge.call("return window.vt.copyLatex()") as? String) ?? document.latex
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(latex, forType: .string)

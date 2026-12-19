@@ -139,16 +139,10 @@ public struct EquationDocument: Codable, Equatable, Sendable {
         } else {
             body = "\\begin{array}{l}\n" + rows.map { $0.isEmpty ? #"\strut"# : rowStyle + $0 }.joined(separator: " \\\\\n") + "\n\\end{array}"
         }
-        var packages = ""
-        if latex.range(of: #"\\(?:a|b)?contract(?:ion|ed)\b|\\nomathglue\b"#, options: .regularExpression) != nil {
-            packages += "\\usepackage{simplewick}\n"
-        }
-        if latex.range(of: #"\\wick\b"#, options: .regularExpression) != nil {
-            packages += "\\usepackage{simpler-wick}\n"
-        }
-        if latex.range(of: #"\\slashed\b"#, options: .regularExpression) != nil {
-            packages += "\\usepackage{slashed}\n"
-        }
+        let packages = [(#"\\(?:a|b)?contract(?:ion|ed)\b|\\nomathglue\b"#, "simplewick"), (#"\\wick\b"#, "simpler-wick"),
+                        (#"\\slashed\b"#, "slashed")]
+            .filter { pattern, _ in latex.range(of: pattern, options: .regularExpression) != nil }
+            .map { _, name in "\\usepackage{\(name)}\n" }.joined()
         return """
         \\documentclass[preview,border=2pt]{standalone}
         \\usepackage{amsmath,amssymb,xcolor}

@@ -1,6 +1,9 @@
 'use strict';
 
 (() => {
+  const { LINE_BREAK, glue, cleanLatex, splitLines, withoutPlaceholders, literalRaw, portableLatex, FONT_COMMANDS, stripFonts,
+    ALIGN_RELATIONS } = VTLatex;
+  const { glyph, tileGlyph, plainError } = VTRender;
   const $ = id => document.getElementById(id);
   const canvas = $('canvas');
   const fieldHost = $('field-host');
@@ -10,48 +13,58 @@
   const tabs = $('tabs');
 
   const FONT_SIZES = [12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96];
-  const EDIT_SCALE = 1.25; // The canvas shows equations a little larger than their export size.
-  const DEFAULT_INK = '#17191D'; // Shown in the canvas as the theme's text color, so it reads in dark mode.
-
-  // `alignment` is how the lines stand: 'left', or 'equals' (at their first relation, as AxMath's
-  // Align At Equal Symbols; see alignLines).
-  const state = { latex: '', fontSize: 32, color: DEFAULT_INK, displayStyle: true, alignment: 'left' };
-  // `zoom` magnifies the canvas (pinch; see setZoom), on top of EDIT_SCALE.
-  const ui = { mode: 'symbols', zoom: 1 };
+  const EDIT_SCALE = 1.25; // The canvas shows equations a little larger than exported.
+  const DEFAULT_INK = '#17191D'; // Drawn in the theme's text color, so it reads in dark mode.
   const ZOOM_RANGE = [0.5, 4];
+
+  // `alignment`: 'left', or 'equals' (at each line's first relation; see alignLines).
+  const state = { latex: '', fontSize: 32, color: DEFAULT_INK, displayStyle: true, alignment: 'left' };
+  const ui = { mode: 'symbols', zoom: 1 }; // `zoom` magnifies the canvas (pinch) on top of EDIT_SCALE.
   const paletteById = new Map(VT_PALETTE.flatMap(category => category.items.map(item => [item.id, item])));
 
-  let lines = [];        // One editor field per line of the document.
-  let loading = false;   // True while the editor is filled from LaTeX; edits are not reported then.
-  let mathfield = null;  // The line with the caret.
-  // A selection across lines (dragged over several lines, or ⌘A): the next edit or copy applies to it.
-  // `from` and `to` are {line, offset} at the top level of their lines; `all` marks ⌘A.
-  let allSelected = false;
+  let lines = []; // One field per document line.
+  let mathfield = null; // The line with the caret.
+  let scratchField = null; // Off screen, for parsing and comparing LaTeX.
+  let loading = false; // Filling the editor from LaTeX: edits are not reported.
+  // A selection across lines (a drag over several lines, ⇧-arrows, ⌘A), or null: `from` and `to` are
+  // {line, offset} at the top level of their lines, `anchor` and `focus` where it was made, `all` ⌘A.
   let span = null;
-  let scratchField = null;
   let overrides = {};
   let keymap = {};
   let greekPending = false;
   let recording = null;
   let codeTimer = null;
   let validationTimer = null;
-  let renderQueue = Promise.resolve();
-  let dynamicTeXMaps = [];
 
-  // ---------------------------------------------------------------- native bridge
+  // ---------------------------------------------------------------- helpers
 
-  // In the app the page talks to the native side; in a browser (the web edition) it does the work itself.
-  const IN_APP = !!window.webkit?.messageHandlers?.vt;
+  const IN_APP = !!window.webkit?.messageHandlers?.vt; // Else the web edition (web.js).
   const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
   function post(type, payload = {}) {
-    if (!IN_APP) { webBridge(type, payload); return; }
+    if (!IN_APP) { window.VTWebBridge?.(type, payload); return; }
     try { window.webkit.messageHandlers.vt.postMessage({ type, ...payload }); }
     catch (error) { console.warn('Native bridge unavailable:', error); }
   }
+  const notifyChange = () => post('change', { ...state });
 
-  function notifyChange() {
-    post('change', { ...state });
+  const store = (key, value) => { try { localStorage.setItem(key, value); } catch (_) { /* Optional. */ } };
+  const stored = key => { try { return localStorage.getItem(key); } catch (_) { return null; } };
+
+  const plain = event => !event.metaKey && !event.ctrlKey && !event.altKey;
+  /** Ends an event the editor has handled. */
+  const consume = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+  /** The line an event happened in, or null. */
+  const lineOf = event => lines.find(field => event.composedPath().includes(field)) ?? null;
+  /** Buttons that act on the equation keep its caret. */
+  const keepFocus = element => element.addEventListener('mousedown', event => event.preventDefault());
+
+  /** A new element with `props` (`dataset` included) and children. */
+  function h(tag, { dataset, ...props } = {}, ...children) {
+    const element = Object.assign(document.createElement(tag), props);
+    Object.assign(element.dataset, dataset);
+    element.append(...children);
+    return element;
   }
 
   // ---------------------------------------------------------------- key combos
@@ -70,76 +83,67 @@
     left: '←', right: '→', up: '↑', down: '↓', tab: '⇥', enter: '↩', space: 'Space', backspace: '⌫',
     forwarddelete: '⌦', escape: '⎋', home: '↖', end: '↘',
   };
-  // Menu and system commands that a recorded shortcut may not take over.
+  // Menu and system commands a recorded shortcut may not take over.
   const RESERVED = new Set(['cmd+c', 'cmd+v', 'cmd+x', 'cmd+z', 'shift+cmd+z', 'cmd+s', 'cmd+w', 'cmd+,', 'cmd+tab',
     'cmd+space', 'cmd+t', 'shift+cmd+n', 'shift+cmd+o', 'alt+shift+cmd+s']);
 
+  /** A key by its position on the keyboard (see KeyCombo.swift), whatever character it types. */
   function keyName(event) {
     if (/^Key[A-Z]$/.test(event.code)) return event.code.slice(3).toLowerCase();
     if (/^Digit[0-9]$/.test(event.code)) return event.code.slice(5);
     return CODE_KEYS[event.code] || null;
   }
 
+  const comboOf = (modifiers, key) => [...MODIFIERS.map(([name]) => modifiers.has(name) && name).filter(Boolean), key].join('+');
+
   function comboFromEvent(event) {
     const key = keyName(event);
     if (!key) return null;
-    // Off a Mac, Ctrl plays the part of ⌘ (the shortcuts are written for ⌘).
-    const flags = IS_MAC ? { ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, cmd: event.metaKey }
-      : { ctrl: false, alt: event.altKey, shift: event.shiftKey, cmd: event.ctrlKey || event.metaKey };
-    return [...MODIFIERS.map(([name]) => flags[name] && name).filter(Boolean), key].join('+');
+    // Off a Mac, Ctrl plays the part of ⌘.
+    const modifiers = IS_MAC ? [event.ctrlKey && 'ctrl', event.altKey && 'alt', event.shiftKey && 'shift', event.metaKey && 'cmd']
+      : [event.altKey && 'alt', event.shiftKey && 'shift', (event.ctrlKey || event.metaKey) && 'cmd'];
+    return comboOf(new Set(modifiers), key);
   }
 
-  /** Canonical form of a combo string such as "Option+K" → "alt+k"; null if invalid. */
+  /** The canonical form of a combo ("Option+K" → "alt+k"), or null. */
   function normalizeCombo(text) {
     const parts = String(text).toLowerCase().split('+').map(part => part.trim());
     const key = KEY_ALIASES[parts.at(-1)] || parts.at(-1);
-    if (!KEY_NAMES.has(key)) return null;
-    const mods = new Set();
-    for (const part of parts.slice(0, -1)) {
-      const name = MODIFIER_ALIASES[part] || part;
-      if (!MODIFIERS.some(([modifier]) => modifier === name)) return null;
-      mods.add(name);
-    }
-    return [...MODIFIERS.map(([name]) => mods.has(name) && name).filter(Boolean), key].join('+');
+    const modifiers = new Set(parts.slice(0, -1).map(part => MODIFIER_ALIASES[part] || part));
+    if (!KEY_NAMES.has(key) || [...modifiers].some(name => !MODIFIERS.some(([modifier]) => modifier === name))) return null;
+    return comboOf(modifiers, key);
   }
 
   function displayCombo(combo) {
     const parts = combo.split('+');
-    const key = parts.pop();
-    if (!IS_MAC) {
-      const words = { cmd: 'Ctrl', alt: 'Alt', shift: 'Shift' };
-      return [...['cmd', 'alt', 'shift'].filter(name => parts.includes(name)).map(name => words[name]),
-        KEY_SYMBOLS[key] || key.toUpperCase()].join('+');
-    }
-    return MODIFIERS.filter(([name]) => parts.includes(name)).map(([, symbol]) => symbol).join('') +
-      (KEY_SYMBOLS[key] || key.toUpperCase());
+    const key = KEY_SYMBOLS[parts.at(-1)] || parts.at(-1).toUpperCase();
+    if (IS_MAC) return MODIFIERS.filter(([name]) => parts.includes(name)).map(([, symbol]) => symbol).join('') + key;
+    const words = { cmd: 'Ctrl', alt: 'Alt', shift: 'Shift' };
+    return [...Object.keys(words).filter(name => parts.includes(name)).map(name => words[name]), key].join('+');
   }
 
   // ---------------------------------------------------------------- keymap
+  //
+  // A binding is { insert: palette id }, { latex } or { command } (see keymap.js). The user's
+  // overrides (a binding, or null to remove a default) are layered over the defaults.
 
   const DEFAULT_KEYMAP = Object.fromEntries(
     Object.entries(VT_DEFAULT_KEYMAP).map(([combo, binding]) => [normalizeCombo(combo), binding]));
 
   function validBinding(binding) {
-    if (!binding || typeof binding !== 'object') return false;
-    if (typeof binding.insert === 'string') return paletteById.has(binding.insert);
-    if (typeof binding.latex === 'string') return binding.latex.length > 0;
-    if (typeof binding.command === 'string') return Object.hasOwn(COMMANDS, binding.command);
+    if (typeof binding?.insert === 'string') return paletteById.has(binding.insert);
+    if (typeof binding?.latex === 'string') return binding.latex.length > 0;
+    if (typeof binding?.command === 'string') return Object.hasOwn(COMMANDS, binding.command);
     return false;
   }
 
   function sanitizeOverrides(raw) {
-    const result = {};
-    for (const [combo, binding] of Object.entries(raw || {})) {
-      const normalized = normalizeCombo(combo);
-      if (normalized) result[normalized] = binding;
-    }
-    return result;
+    return Object.fromEntries(Object.entries(raw || {}).map(([combo, binding]) => [normalizeCombo(combo), binding])
+      .filter(([combo]) => combo));
   }
 
   function rebuildKeymap() {
-    keymap = {};
-    Object.assign(keymap, DEFAULT_KEYMAP);
+    keymap = { ...DEFAULT_KEYMAP };
     for (const [combo, binding] of Object.entries(overrides)) {
       if (binding === null) delete keymap[combo];
       else if (validBinding(binding)) keymap[combo] = binding;
@@ -153,20 +157,13 @@
     rebuildKeymap();
   }
 
-  function sameTarget(a, b) {
-    return a && b && ((a.insert && a.insert === b.insert) || (a.latex && a.latex === b.latex) ||
-      (a.command && a.command === b.command));
-  }
+  const sameTarget = (a, b) => a && b && ((a.insert && a.insert === b.insert) || (a.latex && a.latex === b.latex) ||
+    (a.command && a.command === b.command));
+  const combosFor = binding => Object.entries(keymap).filter(([, bound]) => sameTarget(bound, binding)).map(([combo]) => combo);
 
-  function combosFor(binding) {
-    return Object.entries(keymap).filter(([, bound]) => sameTarget(bound, binding)).map(([combo]) => combo);
-  }
-
-  /** Binds `combo` to `binding`; a palette item keeps only one shortcut, as in classic equation editors. */
+  /** Binds `combo` to `binding`; a palette item keeps one shortcut, as in classic equation editors. */
   function assign(combo, binding) {
-    if (binding.insert) {
-      for (const previous of combosFor(binding)) unassign(previous);
-    }
+    if (binding.insert) for (const previous of combosFor(binding)) unassign(previous);
     overrides[combo] = binding;
     saveOverrides();
   }
@@ -176,79 +173,83 @@
     else delete overrides[combo];
   }
 
-  // Commands that act on a ⌘A selection themselves; any other command ends it first.
-  const SELECTION_COMMANDS = new Set(['selectAll', 'undo', 'redo', 'toggleTheme', 'alignEquals', 'deleteToLineStart', 'fontBold', 'fontItalic', 'fontRoman', 'fontNormal',
-    'fontBoldSymbol', 'fontSans', 'fontMono', 'fontCalligraphic', 'fontScript', 'fontFraktur', 'fontBlackboard']);
-
-  // While raw text is typed in the equation, the moving shortcuts (⌥A, ⌥D…) move through it.
+  // While raw text is typed, the moving shortcuts (⌥A, ⌥D…) move through it.
   const RAW_MOVES = { cursorLeft: 'ArrowLeft', cursorRight: 'ArrowRight', cursorUp: 'ArrowUp', cursorDown: 'ArrowDown',
     lineStart: 'Home', lineEnd: 'End' };
 
+  /** Runs a bound shortcut, also when the native side sends it without a keydown here. */
   function runShortcut(combo) {
     const binding = keymap[normalizeCombo(combo)];
     if (!binding) return false;
     if (composing?.mode === 'math') {
-      // The native side runs bound shortcuts without a keydown here, so raw text is handled here too:
-      // a move goes through it, anything else leaves it in the equation first.
+      // A move goes through the raw text, ⌘⌫ deletes in it, anything else leaves it in the equation.
       const key = RAW_MOVES[binding.command];
       if (key) return handleCompositionKey({ key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
-      if (binding.command === 'deleteToLineStart') {
-        inputKind = 'other';
-        history.lastKind = null;
-        return deleteRawToLineStart();
-      }
+      if (binding.command === 'deleteToLineStart') { endTypingRun(); return deleteRawToLineStart(); }
       parkComposition();
     }
-    // A shortcut is its own undo step (the native side runs it without a keydown here).
-    inputKind = 'other';
-    history.lastKind = null;
+    endTypingRun(); // A shortcut is its own undo step.
     if (binding.insert) return insertItem(paletteById.get(binding.insert));
     if (binding.latex) return insertLatex(binding.latex);
-    if (!SELECTION_COMMANDS.has(binding.command)) setAllSelected(false);
-    return COMMANDS[binding.command]?.() !== false;
+    if (!SELECTION_COMMANDS.has(binding.command)) endSpan();
+    return COMMANDS[binding.command]?.run() !== false;
   }
 
   // ---------------------------------------------------------------- editing
 
   const codeFocused = () => document.activeElement === codeArea;
+  const INSERT = { format: 'latex', insertionMode: 'replaceSelection', feedback: false };
+  const ordered = ([a, b]) => (a <= b ? [a, b] : [b, a]);
+  const selectionRange = model => ordered(model.selection.ranges[0]);
+  /** A selection of atoms: not a caret, nor a caret in an empty slot (its placeholder selected). */
+  const hasSelection = model => !model.selectionIsCollapsed && !model.selectionIsPlaceholder;
+
+  /** Replaces `range` (or the selection) of the line with the caret by `latex`. */
+  function replaceRange(range, latex, selectionMode = 'after') {
+    if (range) mathfield.selection = { ranges: [range] };
+    mathfield.insert(latex, { ...INSERT, selectionMode });
+  }
+
+  /** The selection, or else the one symbol or structure before the caret; null if there is none. */
+  function targetRange(model) {
+    if (hasSelection(model)) return selectionRange(model);
+    const before = model.at(model.position);
+    if (model.selectionIsPlaceholder || !before || before.type === 'first') return null;
+    return [model.position - (before.children?.length ?? 0) - 1, model.position];
+  }
 
   function insertLatex(latex) {
     if (codeFocused()) return insertIntoCode(latex);
     if (!mathfield) return false;
     leaveSelectAll({ replace: true });
     mathfield.focus();
-    // A script with nothing before it (start of a slot, or an empty slot) needs an empty base: {}_{…}.
+    // A script with nothing before it (in an empty slot, at a slot's start) gets an empty base: {}_{…}.
     const model = fieldModel();
-    const anchor = model && caretAtom(model);
-    if (/^[_^]/.test(latex) && (model?.selectionIsPlaceholder || anchor?.type === 'first')) latex = `{}${latex}`;
-    // A script after scripts is a script node of its own (⌘Q 1 → ⌘L 2), as in classic editors;
-    // it is written {a^{1}}_{2}, so tensor indices stay staggered (see scripts/patches).
-    mathfield.insert(latex, {
-      format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'placeholder', focus: true, feedback: false,
-    });
+    if (/^[_^]/.test(latex) && model && (model.selectionIsPlaceholder || caretAtom(model)?.type === 'first')) latex = `{}${latex}`;
+    // A script after scripts is a node of its own (⌘Q 1 → ⌘L 2), written {a^{1}}_{2} (see scripts/patches).
+    mathfield.insert(latex, { ...INSERT, selectionMode: 'placeholder', focus: true });
     groupOperands();
     syncFromField();
     return true;
   }
 
   /**
-   * Inserts a palette item the way classic equation editors do: an accent applies to the symbol
-   * before the caret (or the selection); a template takes the selection into its first slot and
-   * puts the caret in the next one, or at the end of that slot when there is no other.
-   */
-  /**
-   * What a template or symbol does with a ⌘A selection, as in classic editors: over several lines it
-   * replaces the document; within one line it goes after it. An accent ignores the selection and
-   * applies to the symbol before the caret.
+   * A template or symbol with a ⌘A selection, as in classic editors: over several lines it replaces
+   * them (`replace`); within one line it goes after the selection.
    */
   function leaveSelectAll({ replace }) {
-    if (!allSelected) return;
+    if (!span) return;
     const { from, to } = span;
     if (replace && from.line !== to.line) { replaceSpan(''); return; }
-    setAllSelected(false);
+    endSpan();
     focusAt(to.line, to.offset);
   }
 
+  /**
+   * Inserts a palette item as classic equation editors do: an accent applies to the symbol before the
+   * caret (or the selection); a template takes the selection into its first slot and puts the caret
+   * in the next one, or at the end of that slot when there is no other.
+   */
   function insertItem(item) {
     if (!item) return false;
     if (item.action === 'matrix') return openMatrixDialog();
@@ -256,15 +257,16 @@
     leaveSelectAll({ replace: !item.accent });
     const model = fieldModel();
     if (!model) return insertLatex(item.latex);
-    const hadSelection = !model.selectionIsCollapsed && !model.selectionIsPlaceholder;
-    if (item.accent) return applyAccent(item.latex, model, hadSelection);
+    if (item.accent) return applyAccent(item.latex, model);
+    const hadSelection = hasSelection(model);
     insertLatex(item.latex);
     const bold = /^\\(boldsymbol|mathbf)\{#0\}$/.exec(item.latex)?.[1];
     if (bold && fieldModel()?.selectionIsPlaceholder) boldSlots.set(caretAtom(fieldModel()), bold);
     const target = hadSelection ? item.caretWithSelection : item.caret;
     if (target) placeCaretInOperator(target);
-    // The selection filled the only slot: keep the caret at the end of that slot.
-    else if (hadSelection && item.latex.includes('#0') && !fieldModel()?.selectionIsPlaceholder) mathfield.executeCommand('moveToPreviousChar');
+    else if (hadSelection && item.latex.includes('#0') && !fieldModel()?.selectionIsPlaceholder) {
+      mathfield.executeCommand('moveToPreviousChar'); // The selection filled the only slot: stay at its end.
+    }
     syncFromField();
     return true;
   }
@@ -285,31 +287,23 @@
     if (![rows, cols].every(n => Number.isInteger(n) && n >= 1 && n <= 20)) return;
     const kind = $('matrix-kind').value;
     const cells = Array.from({ length: rows }, (_, row) =>
-      Array.from({ length: cols }, (_, col) => row === 0 && col === 0 ? '#0' : '#?').join(' & '));
+      Array.from({ length: cols }, (_, col) => (row === 0 && col === 0 ? '#0' : '#?')).join(' & '));
     $('matrix-dialog').close();
     matrixTarget?.focus();
     insertLatex(`\\begin{${kind}} ${cells.join(' \\\\ ')} \\end{${kind}}`);
   });
 
-  /** Wraps the selection, or the one symbol (or structure) before the caret, in an accent. */
-  function applyAccent(template, model, hadSelection) {
-    let range;
-    if (hadSelection) {
-      range = [...model.selection.ranges[0]].sort((a, b) => a - b);
-    } else {
-      const before = model.at(model.position);
-      if (model.selectionIsPlaceholder || !before || before.type === 'first') return true; // Nothing to accent.
-      range = [model.position - (before.children?.length ?? 0) - 1, model.position];
+  /** Wraps the selection, or the symbol (or structure) before the caret, in an accent. */
+  function applyAccent(template, model) {
+    const range = targetRange(model);
+    if (range) {
+      replaceRange(range, template.replace(/#0/, mathfield.getValue(range[0], range[1], 'latex')));
+      syncFromField();
     }
-    const argument = mathfield.getValue(range[0], range[1], 'latex');
-    mathfield.selection = { ranges: [range] };
-    mathfield.insert(template.replace(/#0/, argument),
-      { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
-    syncFromField();
     return true;
   }
 
-  /** After inserting scripts, ∑ or ∫: put the caret in the lower or upper slot, or the operand. */
+  /** After inserting ∑, ∫ or scripts: the caret goes to the lower or upper slot, or the operand. */
   function placeCaretInOperator(target) {
     const model = fieldModel();
     const atom = model && caretAtom(model);
@@ -323,19 +317,18 @@
       else mathfield.position = model.offsetOf(operator);
       return;
     }
-    const branch = target === 'lower' ? 'subscript' : 'superscript';
-    const atoms = branchAtoms(operator, branch);
+    const atoms = branchAtoms(operator, target === 'lower' ? 'subscript' : 'superscript');
     if (atoms.length) moveCaretTo(model.offsetOf(atoms.at(-1)));
   }
 
-  /** Inserts LaTeX as text in the code editor; the caret lands in the first empty slot. */
+  /** Inserts LaTeX as text in the code pane; the caret lands in the first empty slot. */
   function insertIntoCode(latex) {
     const { selectionStart: start, selectionEnd: end, value } = codeArea;
     const selected = value.slice(start, end);
     const MARK = '\u0000';
     let text = latex.replace(/#@|#0/g, () => selected || MARK).replace(/#[1-9?]/g, MARK);
-    if (/\\[a-zA-Z]+$/.test(text) && /^[a-zA-Z]/.test(value.slice(end))) text += ' ';
-    const caret = text.includes(MARK) ? start + text.indexOf(MARK) : start + text.length;
+    text += glue(text, value.slice(end));
+    const caret = start + (text.includes(MARK) ? text.indexOf(MARK) : text.length);
     text = text.replaceAll(MARK, '');
     codeArea.setRangeText(text, start, end, 'end');
     codeArea.setSelectionRange(caret, caret);
@@ -343,47 +336,15 @@
     return true;
   }
 
-  const FONT_COMMANDS = new Set(['mathrm', 'mathit', 'mathbf', 'boldsymbol', 'bm', 'mathsf', 'mathtt', 'mathcal',
-    'mathscr', 'mathfrak', 'mathbb', 'mathbfit', 'mathnormal']);
-
-  /** Removes font commands (\mathbf{…}, \mathcal{…}…) from LaTeX, keeping their contents. */
-  function stripFonts(latex) {
-    let result = '';
-    for (let index = 0; index < latex.length;) {
-      const match = /^\\([a-zA-Z]+)\s*\{/.exec(latex.slice(index));
-      if (match && FONT_COMMANDS.has(match[1])) {
-        let depth = 1;
-        let end = index + match[0].length;
-        for (; end < latex.length && depth > 0; end += 1) {
-          if (latex[end] === '\\') { end += 1; continue; }
-          if (latex[end] === '{') depth += 1;
-          if (latex[end] === '}') depth -= 1;
-        }
-        result += stripFonts(latex.slice(index + match[0].length, end - 1));
-        index = end;
-      } else {
-        result += latex[index];
-        index += 1;
-      }
-    }
-    return result;
-  }
-
   /** What is typed next has no font, even right after a restyled symbol (MathLive would continue its style). */
-  function resetTypingStyle(field) {
-    field.applyStyle({ variant: 'normal', variantStyle: '' }, { operation: 'set' });
-  }
+  const resetTypingStyle = field => field.applyStyle({ variant: 'normal', variantStyle: '' }, { operation: 'set' });
 
   /**
-   * Sets the font (`command` such as 'mathbf', or null for none) of the selection, or else of the
-   * one symbol or structure just before the caret — like an accent. With nothing before the caret
-   * it does nothing.
+   * Sets the font (`command`, such as 'mathbf', or null for none) of the selection, or else of the one
+   * symbol or structure before the caret, like an accent.
    */
   function setFont(command) {
-    const wrap = text => {
-      const inner = stripFonts(text);
-      return command ? `\\${command}{${inner}}` : inner;
-    };
+    const wrap = text => (command ? `\\${command}{${stripFonts(text)}}` : stripFonts(text));
     if (codeFocused()) {
       const { selectionStart, selectionEnd, value } = codeArea;
       let start = selectionStart;
@@ -398,8 +359,8 @@
       codeArea.dispatchEvent(new Event('input'));
       return true;
     }
-    if (allSelected) {
-      // Across lines a font applies to each line's selected part; after ⌘A everything stays selected.
+    if (span) {
+      // Each line's selected part; after ⌘A everything stays selected.
       const { from, to, all } = span;
       const restyled = lines.map((field, index) => {
         if (index < from.line || index > to.line) return lineLatex(field);
@@ -408,46 +369,37 @@
         const selected = lineLatex(field, start, end);
         return lineLatex(field, 0, start) + (selected.trim() ? wrap(selected.trim()) : selected) + lineLatex(field, end);
       }).join(LINE_BREAK);
-      setAllSelected(false, mathfield, false);
+      endSpan(mathfield, false);
       setDocumentLatex(restyled).then(() => { syncFromField(); if (all) selectAll(); });
       return true;
     }
     const model = fieldModel();
     if (!mathfield || !model) return false;
     mathfield.focus();
-    const hadSelection = !model.selectionIsCollapsed && !model.selectionIsPlaceholder;
-    let start, end;
-    if (hadSelection) {
-      [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-    } else {
-      const before = model.at(model.position);
-      if (model.selectionIsPlaceholder || !before || before.type === 'first') return true; // Nothing to restyle.
-      end = model.position;
-      start = end - (before.children?.length ?? 0) - 1;
-    }
+    const hadSelection = hasSelection(model);
+    const range = targetRange(model);
+    if (!range) return true;
+    const [start, end] = range;
     const selected = mathfield.getValue(start, end, 'latex');
-    const topLevel = model.at(start + 1)?.parent === model.root && model.at(end)?.parent === model.root;
-    if (!topLevel) {
-      // Inside a structure: MathLive's insert (it writes bold Latin letters as \mathbf).
-      mathfield.selection = { ranges: [[start, end]] };
-      mathfield.insert(wrap(selected), { format: 'latex', insertionMode: 'replaceSelection',
-        selectionMode: hadSelection ? 'item' : 'after', feedback: false });
+    if (model.at(start + 1)?.parent !== model.root || model.at(end)?.parent !== model.root) {
+      // Inside a structure: MathLive's insert (which writes bold Latin letters as \mathbf).
+      replaceRange(range, wrap(selected), hadSelection ? 'item' : 'after');
       if (!hadSelection) resetTypingStyle(mathfield);
       syncFromField();
       return true;
     }
-    // Rebuilding the line keeps the exact command (MathLive's insert would turn \boldsymbol{x} into \mathbf{x}).
+    // At the top level the line is rebuilt, keeping the command (MathLive would turn \boldsymbol into \mathbf).
     const field = mathfield;
     const before = field.getValue(0, start, 'latex');
     const after = field.getValue(end, field.lastOffset, 'latex');
     const middle = wrap(selected);
-    const glue = (left, right) => (/\\[a-zA-Z]+$/.test(left) && /^[a-zA-Z]/.test(right) ? ' ' : '');
     const remaining = field.lastOffset - end;
     setLineValue(lines.indexOf(field), before + glue(before, middle) + middle + glue(middle, after) + after).then(updated => {
       updated.focus();
       const newEnd = updated.lastOffset - remaining;
-      if (hadSelection) updated.selection = { ranges: [[start, newEnd]] };
-      else {
+      if (hadSelection) {
+        updated.selection = { ranges: [[start, newEnd]] };
+      } else {
         updated.position = newEnd;
         resetTypingStyle(updated);
       }
@@ -456,21 +408,25 @@
     return true;
   }
 
-  function matrixCommand(name) {
-    if (codeFocused() || !mathfield) return false;
-    // Outside a matrix MathLive would turn the line into \displaylines rows.
+  /** The array (matrix) holding the caret, or null. */
+  function caretArray() {
     const model = fieldModel();
     let atom = model && caretAtom(model);
     while (atom && atom.type !== 'array') atom = atom.parent;
-    if (!atom) return false;
+    return atom;
+  }
+
+  function matrixCommand(name) {
+    // Outside a matrix MathLive would turn the line into \displaylines rows.
+    if (codeFocused() || !mathfield || !caretArray()) return false;
     mathfield.executeCommand(name);
     syncFromField();
     return true;
   }
 
   /**
-   * Removes the row above or below (axis 'row', direction -1/+1) or the column left or right of
-   * the caret's cell, as classic editors do; the caret stays in its cell.
+   * Removes the row above or below (axis 'row', direction ∓1) or the column left or right of the
+   * caret's cell, as classic editors do; the caret stays in its cell.
    */
   function removeNeighbor(axis, direction) {
     if (codeFocused() || !mathfield) return false;
@@ -485,78 +441,59 @@
     moveCaretTo(model.offsetOf(branchAtoms(array, target).at(-1)));
     mathfield.executeCommand(axis === 'row' ? 'removeRow' : 'removeColumn');
     const home = axis === 'row' ? [direction < 0 ? row - 1 : row, col] : [row, direction < 0 ? col - 1 : col];
-    const after = fieldModel();
     const atoms = branchAtoms(array, home);
-    if (atoms.length) moveCaretTo(after.offsetOf(atoms.at(-1)));
+    if (atoms.length) moveCaretTo(fieldModel().offsetOf(atoms.at(-1)));
     syncFromField();
     return true;
   }
 
+  const FONTS = { // Command → [LaTeX command, title].
+    fontRoman: ['mathrm', 'upright'], fontNormal: [null, 'normal (remove font)'], fontItalic: ['mathit', 'italic'],
+    fontBold: ['mathbf', 'bold'], fontBoldSymbol: ['boldsymbol', 'bold symbol'], fontSans: ['mathsf', 'sans serif'],
+    fontMono: ['mathtt', 'typewriter'], fontCalligraphic: ['mathcal', 'calligraphic'], fontScript: ['mathscr', 'script'],
+    fontFraktur: ['mathfrak', 'fraktur'], fontBlackboard: ['mathbb', 'blackboard bold'],
+  };
+  const command = (title, run) => ({ title, run });
   const COMMANDS = {
-    toggleMode: () => setMode(ui.mode === 'symbols' ? 'code' : 'symbols', { focus: true }),
-    applyCode: () => {
+    toggleMode: command('Switch between symbols and LaTeX code', () => setMode(ui.mode === 'symbols' ? 'code' : 'symbols', { focus: true })),
+    applyCode: command('Apply LaTeX code to the equation', () => {
       if (!codeFocused()) return false;
       applyCodeNow();
       mathfield?.focus();
       return true;
-    },
-    greekNext: () => { setGreekPending(true); return true; },
-    fontRoman: () => setFont('mathrm'),
-    fontNormal: () => setFont(null),
-    fontItalic: () => setFont('mathit'),
-    fontBold: () => setFont('mathbf'),
-    fontBoldSymbol: () => setFont('boldsymbol'),
-    fontSans: () => setFont('mathsf'),
-    fontMono: () => setFont('mathtt'),
-    fontCalligraphic: () => setFont('mathcal'),
-    fontScript: () => setFont('mathscr'),
-    fontFraktur: () => setFont('mathfrak'),
-    fontBlackboard: () => setFont('mathbb'),
-    removeRowAbove: () => removeNeighbor('row', -1),
-    removeRowBelow: () => removeNeighbor('row', 1),
-    removeColumnLeft: () => removeNeighbor('column', -1),
-    removeColumnRight: () => removeNeighbor('column', 1),
-    addRowBefore: () => matrixCommand('addRowBefore'),
-    addRowAfter: () => matrixCommand('addRowAfter'),
-    addColumnBefore: () => matrixCommand('addColumnBefore'),
-    addColumnAfter: () => matrixCommand('addColumnAfter'),
-    removeRow: () => matrixCommand('removeRow'),
-    removeColumn: () => matrixCommand('removeColumn'),
-    selectAll: () => selectAll(),
-    deleteToLineStart: () => deleteToLineStart(),
-    deleteLine: () => deleteToLineStart(), // Its name in shortcuts saved by earlier versions.
-    cursorUp: () => moveCaret('up'),
-    cursorDown: () => moveCaret('down'),
-    cursorLeft: () => moveCaret('left'),
-    cursorRight: () => moveCaret('right'),
-    lineStart: () => moveCaret('lineStart'),
-    lineEnd: () => moveCaret('lineEnd'),
-    toggleTheme: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', { save: true }),
-    alignEquals: () => setAlignment(state.alignment === 'equals' ? 'left' : 'equals'),
-    undo: () => stepHistory(-1),
-    redo: () => stepHistory(1),
+    }),
+    greekNext: command('Type the next letter in Greek', () => setGreekPending(true)),
+    ...Object.fromEntries(Object.entries(FONTS).map(([name, [latex, title]]) =>
+      [name, command(`Font: ${title}${latex ? ` (\\${latex})` : ''}`, () => setFont(latex))])),
+    removeRowAbove: command('Matrix: delete the row above', () => removeNeighbor('row', -1)),
+    removeRowBelow: command('Matrix: delete the row below', () => removeNeighbor('row', 1)),
+    removeColumnLeft: command('Matrix: delete the column on the left', () => removeNeighbor('column', -1)),
+    removeColumnRight: command('Matrix: delete the column on the right', () => removeNeighbor('column', 1)),
+    addRowBefore: command('Matrix: insert row above', () => matrixCommand('addRowBefore')),
+    addRowAfter: command('Matrix: insert row below', () => matrixCommand('addRowAfter')),
+    addColumnBefore: command('Matrix: insert column before', () => matrixCommand('addColumnBefore')),
+    addColumnAfter: command('Matrix: insert column after', () => matrixCommand('addColumnAfter')),
+    removeRow: command('Matrix: delete row', () => matrixCommand('removeRow')),
+    removeColumn: command('Matrix: delete column', () => matrixCommand('removeColumn')),
+    selectAll: command('Select all', () => selectAll()),
+    deleteToLineStart: command('Delete to the start of the line', () => deleteToLineStart()),
+    deleteLine: command('Delete to the start of the line', () => deleteToLineStart()), // Saved by earlier versions.
+    cursorUp: command('Move up', () => moveCaret('up')),
+    cursorDown: command('Move down', () => moveCaret('down')),
+    cursorLeft: command('Move left', () => moveCaret('left')),
+    cursorRight: command('Move right', () => moveCaret('right')),
+    lineStart: command('Move to start of line', () => moveCaret('lineStart')),
+    lineEnd: command('Move to end of line', () => moveCaret('lineEnd')),
+    toggleTheme: command('Light / dark theme', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', { save: true })),
+    alignEquals: command('Align lines at =', () => setAlignment(state.alignment === 'equals' ? 'left' : 'equals')),
+    undo: command('Undo', () => stepHistory(-1)),
+    redo: command('Redo', () => stepHistory(1)),
   };
+  // Commands that act on a selection across lines themselves; any other ends it first.
+  const SELECTION_COMMANDS = new Set(['selectAll', 'undo', 'redo', 'toggleTheme', 'alignEquals', 'deleteToLineStart',
+    ...Object.keys(FONTS)]);
 
-  const COMMAND_TITLES = {
-    toggleMode: 'Switch between symbols and LaTeX code', applyCode: 'Apply LaTeX code to the equation',
-    greekNext: 'Type the next letter in Greek', fontRoman: 'Font: upright (\\mathrm)',
-    fontNormal: 'Font: normal (remove font)', fontItalic: 'Font: italic (\\mathit)', fontBold: 'Font: bold (\\mathbf)',
-    fontBoldSymbol: 'Font: bold symbol (\\boldsymbol)', fontSans: 'Font: sans serif (\\mathsf)',
-    fontMono: 'Font: typewriter (\\mathtt)', fontCalligraphic: 'Font: calligraphic (\\mathcal)',
-    fontScript: 'Font: script (\\mathscr)', fontFraktur: 'Font: fraktur (\\mathfrak)',
-    fontBlackboard: 'Font: blackboard bold (\\mathbb)',
-    removeRowAbove: 'Matrix: delete the row above', removeRowBelow: 'Matrix: delete the row below',
-    removeColumnLeft: 'Matrix: delete the column on the left', removeColumnRight: 'Matrix: delete the column on the right',
-    addRowBefore: 'Matrix: insert row above', addRowAfter: 'Matrix: insert row below',
-    addColumnBefore: 'Matrix: insert column before', addColumnAfter: 'Matrix: insert column after',
-    removeRow: 'Matrix: delete row', removeColumn: 'Matrix: delete column', undo: 'Undo', redo: 'Redo',
-    selectAll: 'Select all', deleteToLineStart: 'Delete to the start of the line', deleteLine: 'Delete to the start of the line',
-    cursorUp: 'Move up', cursorDown: 'Move down', cursorLeft: 'Move left', cursorRight: 'Move right',
-    lineStart: 'Move to start of line', lineEnd: 'Move to end of line', toggleTheme: 'Light / dark theme',
-    alignEquals: 'Align lines at =',
-  };
-
-  /** Shows the light or dark theme (theme.js applies it); `save` keeps the choice in the app. */
+  /** Shows the light or dark theme (theme.js applies it); `save` keeps the choice. */
   function setTheme(mode, { save = false } = {}) {
     window.VT_THEME = mode;
     window.VT_APPLY_THEME?.();
@@ -564,11 +501,16 @@
     return true;
   }
 
+  // ---------------------------------------------------------------- selection across lines
+
   function selectAll() {
     if (codeFocused()) { codeArea.select(); return true; }
     if (!mathfield) return false;
     mathfield.focus();
-    if (lines.length > 1 || mathfield.lastOffset > 0) setAllSelected(true);
+    if (lines.length > 1 || mathfield.lastOffset > 0) {
+      const last = lines.length - 1;
+      setSpan({ line: 0, offset: 0 }, { line: last, offset: lines[last].lastOffset }, true);
+    }
     return true;
   }
 
@@ -576,14 +518,19 @@
   const lineLatex = (field, start = 0, end = field.lastOffset) =>
     withoutPlaceholders(portableLatex(start < end ? field.getValue(start, end, 'latex') : ''));
 
-  /** An offset inside a structure widened to the start (or end) of its top-level atom. */
+  /** An offset inside a structure, widened to the start (or end) of its top-level atom. */
   function topLevelOffset(field, offset, toEnd) {
     const model = fieldModel(field);
     let atom = model?.at(offset);
     if (!atom || atom.isRoot || atom.parent === model.root) return offset;
     while (atom.parent && atom.parent !== model.root) atom = atom.parent;
-    const [start, end] = atomRange(model, atom);
-    return toEnd ? end : start;
+    return atomRange(model, atom)[toEnd ? 1 : 0];
+  }
+
+  /** The start or end of a line's selection as a position {line, offset} at the top level. */
+  function topLevelPosition(field, toEnd) {
+    const [start, end] = selectionRange(fieldModel(field));
+    return { line: lines.indexOf(field), offset: topLevelOffset(field, toEnd ? end : start, toEnd) };
   }
 
   /** Selects from `anchor` to `focus` ({line, offset}) across lines. */
@@ -595,45 +542,32 @@
       to: { line: last.line, offset: topLevelOffset(lines[last.line], last.offset, true) },
       anchor, focus, all,
     };
-    allSelected = true;
     paintSpan();
   }
 
   /**
-   * Shows the selection in every line it covers, also in the lines without focus. With `redraw`,
-   * each line's selection is set anew: right after a drag MathLive may leave the selection of the
-   * line it captured the drag in undrawn, although set.
+   * Shows the selection in every line it covers, also those without focus. With `redraw` each line's
+   * selection is set anew: right after a drag MathLive may leave a line's selection set but undrawn.
    */
   function paintSpan({ redraw = false } = {}) {
     lines.forEach((field, index) => {
       const covered = !!span && index >= span.from.line && index <= span.to.line;
       field.shadowRoot?.querySelector('.ML__container')?.classList.toggle('vt-all-selected', covered);
+      const [current] = field.selection.ranges;
       if (!covered) {
-        // A line the selection no longer covers (it shrank) keeps no selection of its own.
-        const [range] = field.selection.ranges;
-        if (span && range[0] !== range[1]) field.position = Math.max(...range);
+        if (span && current[0] !== current[1]) field.position = Math.max(...current); // The selection shrank.
         return;
       }
       const start = index === span.from.line ? span.from.offset : 0;
       const end = index === span.to.line ? span.to.offset : field.lastOffset;
-      const [current] = field.selection.ranges;
       if (redraw) field.selection = { ranges: [[start, start]] };
       if (redraw || Math.min(...current) !== start || Math.max(...current) !== end) field.selection = { ranges: [[start, end]] };
     });
   }
 
-  /**
-   * Selects every line (⌘A), or ends a selection across lines: the selections of all lines but
-   * `keep` (the line being edited, or the one just clicked) collapse.
-   */
-  function setAllSelected(value, keep = mathfield, collapse = true) {
-    if (value) {
-      const last = lines.length - 1;
-      setSpan({ line: 0, offset: 0 }, { line: last, offset: lines[last].lastOffset }, true);
-      return;
-    }
-    if (!allSelected) return;
-    allSelected = false;
+  /** Ends a selection across lines; the lines but `keep` (edited, or just clicked) lose theirs too. */
+  function endSpan(keep = mathfield, collapse = true) {
+    if (!span) return;
     span = null;
     for (const field of lines) field.shadowRoot?.querySelector('.ML__container')?.classList.remove('vt-all-selected');
     if (collapse) collapseLines(keep);
@@ -641,9 +575,104 @@
 
   const collapseLines = keep => { for (const field of lines) if (field !== keep) field.position = field.lastOffset; };
 
+  /** The LaTeX of the selection across lines. */
+  function spanLatex() {
+    const { from, to } = span;
+    if (from.line === to.line) return lineLatex(lines[from.line], from.offset, to.offset);
+    const middle = lines.slice(from.line + 1, to.line).map(field => lineLatex(field));
+    return [lineLatex(lines[from.line], from.offset), ...middle, lineLatex(lines[to.line], 0, to.offset)].join(LINE_BREAK);
+  }
+
   /**
-   * Focuses a line. MathLive hands it the keyboard only 60 ms later; keys typed meanwhile would go
-   * to the previous line, so until then they are sent to this one (see the keydown handler).
+   * Replaces the selection across lines with `latex` (which may hold several lines), the caret after
+   * it. A single line is replaced at once, so that a key typed right after goes in after it.
+   */
+  function replaceSpan(latex = '') {
+    if (!span) return;
+    const { from, to } = span;
+    const head = lineLatex(lines[from.line], 0, from.offset);
+    const tail = lineLatex(lines[to.line], to.offset);
+    const tailOffsets = lines[to.line].lastOffset - to.offset;
+    const parts = latex ? splitLines(cleanLatex(latex)) : [''];
+    parts[0] = head + glue(head, parts[0]) + parts[0];
+    parts[parts.length - 1] += glue(parts.at(-1), tail) + tail;
+    endSpan(null, false);
+    if (parts.length === 1) {
+      const field = lines[from.line];
+      for (let index = to.line; index > from.line; index -= 1) removeLine(lines[index], field);
+      field.setValue(parts[0], { silenceNotifications: true, format: 'latex' });
+      restorePlaceholders(field);
+      focusAt(from.line, field.lastOffset - tailOffsets);
+      syncFromField();
+      return;
+    }
+    const before = lines.slice(0, from.line).map(field => lineLatex(field));
+    const after = lines.slice(to.line + 1).map(field => lineLatex(field));
+    setDocumentLatex([...before, ...parts, ...after].join(LINE_BREAK)).then(() => {
+      const line = from.line + parts.length - 1;
+      focusAt(line, lines[line].lastOffset - tailOffsets);
+      syncFromField();
+    });
+  }
+
+  /** The caret's horizontal position in a line, for moving to the line above or below. */
+  function caretX(field, offset) {
+    const atom = fieldModel(field).at(offset);
+    const box = atom && field._mathfield.getHTMLElement?.(atom)?.getBoundingClientRect();
+    return box ? (atom.type === 'first' ? box.left : box.right) : field.getBoundingClientRect().left;
+  }
+
+  /**
+   * ⇧ with an arrow across lines: the selection's moving end goes one top-level element left or right
+   * (on to the next line at a line's edge), or to the line above or below. True if the key was used.
+   */
+  function extendAcrossLines(key) {
+    const model = fieldModel();
+    if (!model || composing) return false;
+    let anchor;
+    let focus;
+    if (span) {
+      ({ anchor, focus } = span);
+    } else {
+      // A selection leaves its line only from the line's edge, or vertically from the top level.
+      const atTop = model.at(model.position)?.parent === model.root;
+      const [start, end] = selectionRange(model);
+      const index = lines.indexOf(mathfield);
+      const leaves = (key === 'right' && end === mathfield.lastOffset && index < lines.length - 1) ||
+        (key === 'left' && start === 0 && index > 0) ||
+        (atTop && key === 'down' && index < lines.length - 1) || (atTop && key === 'up' && index > 0);
+      if (!leaves) return false;
+      const forward = key === 'right' || key === 'down';
+      anchor = topLevelPosition(mathfield, !forward);
+      focus = topLevelPosition(mathfield, forward);
+    }
+    const field = lines[focus.line];
+    const focusModel = fieldModel(field);
+    let next = { ...focus };
+    if (key === 'left' || key === 'right') {
+      const atom = key === 'right' ? focusModel.at(focus.offset)?.rightSibling ?? null : focusModel.at(focus.offset);
+      if (key === 'right' && atom) next.offset = focusModel.offsetOf(atom);
+      else if (key === 'left' && atom && atom.type !== 'first') next.offset = atomRange(focusModel, atom)[0];
+      else if (key === 'right' && focus.line < lines.length - 1) next = { line: focus.line + 1, offset: 0 };
+      else if (key === 'left' && focus.line > 0) next = { line: focus.line - 1, offset: lines[focus.line - 1].lastOffset };
+    } else {
+      const target = focus.line + (key === 'down' ? 1 : -1);
+      if (target >= 0 && target < lines.length) next = { line: target, offset: offsetAtX(lines[target], caretX(field, focus.offset)) };
+    }
+    if (next.line === anchor.line && next.offset === anchor.offset) {
+      endSpan(null);
+      focusAt(next.line, next.offset);
+    } else {
+      setSpan(anchor, next);
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------- focus and scrolling
+
+  /**
+   * Focuses a line. MathLive hands it the keyboard 60 ms later: until then keys typed are sent to it
+   * (see the keydown handler) instead of the previous line.
    */
   let pendingFocus = null;
   function focusNow(field) {
@@ -659,19 +688,10 @@
     field.position = Math.min(offset, field.lastOffset);
   }
 
-  /** A position {line, offset} at the top level of its line: the start or end of the element it is in. */
-  function topLevelPosition(field, toEnd) {
-    const model = fieldModel(field);
-    const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-    return { line: lines.indexOf(field), offset: topLevelOffset(field, toEnd ? end : start, toEnd) };
-  }
-
   /**
-   * Keeps the caret of the line being edited in view by scrolling the canvas, which holds the lines
-   * at their full width (see #field-host); MathLive would scroll the whole line into view instead.
-   * Run once the line is drawn: MathLive draws on the next frame, and this frame callback comes after.
-   * Not while a button is held: what is clicked or dragged over is in view (and during a drag MathLive
-   * may report a passing selection that ends at the start of the line).
+   * Keeps the caret in view by scrolling the canvas, which holds the lines at full width (MathLive
+   * would scroll the whole line). Runs after MathLive draws (on the next frame), and not while a
+   * button is held: what is clicked or dragged over is in view.
    */
   let revealFrame = 0;
   let pointerHeld = false;
@@ -701,126 +721,24 @@
     });
   }
 
-  /** The caret's horizontal position in a line, for moving to the line above or below. */
-  function caretX(field, offset) {
-    const model = fieldModel(field);
-    const atom = model.at(offset);
-    const box = atom && field._mathfield.getHTMLElement?.(atom)?.getBoundingClientRect();
-    return box ? (atom.type === 'first' ? box.left : box.right) : field.getBoundingClientRect().left;
-  }
+  // ---------------------------------------------------------------- deleting and copying
 
   /**
-   * ⇧ with an arrow across lines: the selection's moving end goes one top-level element left or
-   * right (on to the line before or after at a line's edge), or to the line above or below.
-   * Returns true if the key was used.
-   */
-  function extendAcrossLines(key) {
-    const model = fieldModel();
-    if (!model || composing) return false;
-    let anchor;
-    let focus;
-    if (allSelected) {
-      ({ anchor, focus } = span);
-    } else {
-      // Only from a line's edge (or vertically, at the top level) does a selection leave its line.
-      const atTop = model.at(model.position)?.parent === model.root;
-      const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-      const index = lines.indexOf(mathfield);
-      const leaves = (key === 'right' && end === mathfield.lastOffset && index < lines.length - 1) ||
-        (key === 'left' && start === 0 && index > 0) ||
-        (atTop && key === 'down' && index < lines.length - 1) || (atTop && key === 'up' && index > 0);
-      if (!leaves) return false;
-      const forward = key === 'right' || key === 'down';
-      anchor = topLevelPosition(mathfield, !forward);
-      focus = topLevelPosition(mathfield, forward);
-    }
-    const field = lines[focus.line];
-    const fieldModel_ = fieldModel(field);
-    let next = { ...focus };
-    if (key === 'left' || key === 'right') {
-      const atom = key === 'right' ? fieldModel_.at(focus.offset)?.rightSibling ?? null : fieldModel_.at(focus.offset);
-      if (key === 'right' && atom) next.offset = fieldModel_.offsetOf(atom);
-      else if (key === 'left' && atom && atom.type !== 'first') next.offset = atomRange(fieldModel_, atom)[0];
-      else if (key === 'right' && focus.line < lines.length - 1) next = { line: focus.line + 1, offset: 0 };
-      else if (key === 'left' && focus.line > 0) next = { line: focus.line - 1, offset: lines[focus.line - 1].lastOffset };
-    } else {
-      const target = focus.line + (key === 'down' ? 1 : -1);
-      if (target >= 0 && target < lines.length) next = { line: target, offset: offsetAtX(lines[target], caretX(field, focus.offset)) };
-    }
-    if (next.line === anchor.line && next.offset === anchor.offset) {
-      setAllSelected(false, null);
-      focusAt(next.line, next.offset);
-      return true;
-    }
-    setSpan(anchor, next);
-    return true;
-  }
-
-  /** The LaTeX of the selection across lines. */
-  function spanLatex() {
-    const { from, to } = span;
-    if (from.line === to.line) return lineLatex(lines[from.line], from.offset, to.offset);
-    const middle = lines.slice(from.line + 1, to.line).map(field => lineLatex(field));
-    return [lineLatex(lines[from.line], from.offset), ...middle, lineLatex(lines[to.line], 0, to.offset)].join(LINE_BREAK);
-  }
-
-  /**
-   * Replaces the selection across lines with `latex` (which may hold several lines) and puts the
-   * caret after it. A single line is replaced at once, so a key typed right after goes in after it.
-   */
-  function replaceSpan(latex = '') {
-    if (!span) return;
-    const { from, to } = span;
-    const glue = (left, right) => (/\\[a-zA-Z]+$/.test(left) && /^[a-zA-Z]/.test(right) ? ' ' : '');
-    const head = lineLatex(lines[from.line], 0, from.offset);
-    const tail = lineLatex(lines[to.line], to.offset);
-    const tailOffsets = lines[to.line].lastOffset - to.offset;
-    const parts = latex ? splitLines(cleanLatex(latex)) : [''];
-    parts[0] = head + glue(head, parts[0]) + parts[0];
-    parts[parts.length - 1] += glue(parts.at(-1), tail) + tail;
-    setAllSelected(false, null, false);
-    if (parts.length === 1) {
-      const field = lines[from.line];
-      for (let index = to.line; index > from.line; index -= 1) removeLine(lines[index], field);
-      field.setValue(parts[0], { silenceNotifications: true, format: 'latex' });
-      restorePlaceholders(field);
-      focusAt(from.line, field.lastOffset - tailOffsets);
-      syncFromField();
-      return;
-    }
-    const before = lines.slice(0, from.line).map(field => lineLatex(field));
-    const after = lines.slice(to.line + 1).map(field => lineLatex(field));
-    setDocumentLatex([...before, ...parts, ...after].join(LINE_BREAK)).then(() => {
-      const line = from.line + parts.length - 1;
-      focusAt(line, lines[line].lastOffset - tailOffsets);
-      syncFromField();
-    });
-  }
-
-  /** Replaces the whole document with one empty line. */
-  function clearDocument() {
-    if (!span) setAllSelected(true);
-    if (span) replaceSpan('');
-  }
-
-  /**
-   * ⌘⌫: deletes from the caret back to the start of the line, as in text editors (aaaa|bbb → |bbb).
-   * Inside a structure it deletes back to the start of the caret's slot, not cutting the structure
-   * in half. With a selection, or nothing before the caret, it is a Backspace: at the start of a
-   * line it joins the line above.
+   * ⌘⌫: deletes from the caret back to the start of the line (inside a structure, of the caret's
+   * slot). With a selection, or nothing before the caret, it is a Backspace.
    */
   function deleteToLineStart() {
     if (codeFocused()) {
       const { value, selectionStart, selectionEnd } = codeArea;
       const start = value.lastIndexOf('\n', selectionStart - 1) + 1;
       if (selectionStart !== selectionEnd) codeArea.setRangeText('', selectionStart, selectionEnd, 'end');
-      else if (start === selectionStart && start > 0) codeArea.setRangeText('', start - 1, start, 'end'); // Join with the line above.
+      else if (start === selectionStart && start > 0) codeArea.setRangeText('', start - 1, start, 'end'); // Joins the line above.
       else codeArea.setRangeText('', start, selectionStart, 'end');
       codeArea.dispatchEvent(new Event('input'));
       return true;
     }
     if (!mathfield) return false;
-    if (allSelected) { replaceSpan(''); return true; }
+    if (span) { replaceSpan(''); return true; }
     mathfield.focus();
     if (!fieldModel()) return false;
     if (!deleteToSlotStart() && !handleEditingKey({ key: 'Backspace', shiftKey: false }, 'backspace')) mathfield.executeCommand('deleteBackward');
@@ -833,13 +751,14 @@
     const here = model?.selectionIsCollapsed ? model.at(model.position) : null;
     if (!here || here.type === 'first' || isMiddle(here)) return false;
     const start = hasMiddle(here.parent) ? segmentAt(here).boundary : branchAtoms(here.parent, here.parentBranch)[0];
-    mathfield.selection = { ranges: [[model.offsetOf(start), model.position]] };
+    const range = [model.offsetOf(start), model.position];
     if (!here.parent.isRoot && (!here.rightSibling || isMiddle(here.rightSibling))) {
-      // A slot left empty keeps its place, as after Backspace; MathLive would drop an empty script.
-      mathfield.insert('\\placeholder{}', { format: 'latex', insertionMode: 'replaceSelection', feedback: false });
-      selectPlaceholderAt(model.offsetOf(start) + 1);
+      // A slot left empty keeps its place, as after Backspace (MathLive would drop an empty script).
+      replaceRange(range, '\\placeholder{}', 'placeholder');
+      selectPlaceholderAt(range[0] + 1);
       syncFromField();
     } else {
+      mathfield.selection = { ranges: [range] };
       mathfield.executeCommand('deleteBackward');
     }
     return true;
@@ -859,17 +778,17 @@
     return true;
   }
 
-  /** The LaTeX of the selection (the whole document after ⌘A), or null when nothing is selected. */
+  /** The LaTeX of the selection (across lines too), or null when nothing is selected. */
   function selectionLatex() {
-    if (allSelected) return literalRaw(spanLatex());
+    if (span) return literalRaw(spanLatex());
     if (codeFocused()) {
       const { selectionStart, selectionEnd, value } = codeArea;
       return selectionStart === selectionEnd ? null : literalRaw(value.slice(selectionStart, selectionEnd));
     }
     const model = fieldModel();
-    if (!model || model.selectionIsCollapsed || model.selectionIsPlaceholder) return null;
-    const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-    return literalRaw(withoutPlaceholders(portableLatex(mathfield.getValue(start, end, 'latex'))));
+    if (!model || !hasSelection(model)) return null;
+    const [start, end] = selectionRange(model);
+    return literalRaw(lineLatex(mathfield, start, end));
   }
 
   /** The LaTeX to copy: the selection, or else the whole document. */
@@ -878,54 +797,11 @@
   function setGreekPending(active) {
     greekPending = active;
     $('greek-indicator').hidden = !active;
+    return true;
   }
 
   // ---------------------------------------------------------------- lines and fields
 
-  function cleanLatex(latex) {
-    const source = latex.trim();
-    if (source.startsWith('$$') && source.endsWith('$$') && source.length >= 4) return source.slice(2, -2).trim();
-    if (source.startsWith('$') && source.endsWith('$') && source.length >= 2) return source.slice(1, -1).trim();
-    if ((source.startsWith('\\[') && source.endsWith('\\]')) ||
-        (source.startsWith('\\(') && source.endsWith('\\)'))) return source.slice(2, -2).trim();
-    return source;
-  }
-
-  /**
-   * Splits a document into its lines. A newline inside braces or an environment (an `aligned`
-   * block written over several lines, say) belongs to that line rather than starting a new one.
-   */
-  function splitLines(latex) {
-    // Lines are separated by \\ on a line of its own, as classic editors write it, or (in older
-    // documents) by \\ at the end of a line; the separator is not part of the line.
-    const finish = line => line.replace(/\s*\\\\\s*$/, '');
-    const result = [];
-    let current = null;
-    let depth = 0;
-    let brokenAtEnd = false; // The previous line ended with \\ (the older style).
-    for (const raw of latex.split('\n')) {
-      if (current === null && raw.trim() === '\\\\' && result.length && !brokenAtEnd) {
-        brokenAtEnd = true; // A separator line.
-        continue;
-      }
-      current = current === null ? raw : `${current}\n${raw}`;
-      // An escaped \% is text, not the start of a comment.
-      const code = raw.replace(/\\\\/g, '').replace(/\\[{}%]/g, '').replace(/%.*$/, '');
-      depth += (code.match(/\{/g) || []).length - (code.match(/\}/g) || []).length;
-      depth += (code.match(/\\begin\{/g) || []).length - (code.match(/\\end\{/g) || []).length;
-      if (depth <= 0) {
-        brokenAtEnd = /\\\\\s*$/.test(current);
-        result.push(finish(current));
-        current = null;
-        depth = 0;
-      }
-    }
-    if (current !== null) result.push(finish(current));
-    return result.length ? result : [''];
-  }
-
-  // Empty slots are drawn like a classic equation editor's: a borderless light-blue block.
-  // The slot holding the caret is a deeper blue, without MathLive's selection rectangle around it.
   // Typed function names become their commands (sin → \sin), as in classic editors; nothing else is
   // converted (MathLive would also turn pi, dx, -> and others into symbols, and lim into a template).
   const FUNCTION_NAMES = new Set(['sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'arcsin', 'arccos', 'arctan',
@@ -935,26 +811,22 @@
   const ACCENTS = new Set(['hat', 'check', 'tilde', 'bar', 'vec', 'dot', 'ddot', 'dddot', 'acute', 'grave', 'breve',
     'mathring', 'widehat', 'widetilde', 'overline', 'underline', 'overrightarrow', 'overleftarrow',
     'overleftrightarrow', 'underrightarrow', 'underleftarrow']);
-  const LINE_BREAK = '\n\\\\\n'; // Between the lines of the document, as classic editors write it.
-  const SLOT = { width: 0.42, height: 0.69 }; // An empty slot's block, in em (see sizeSlots).
+  const { SLOT, rowMetrics } = VTLayout;
+  // Inside each line's shadow root, after MathLive's own stylesheet: equal selectors lose to it.
   const FIELD_CSS = `
-    /* The block sits on the baseline at the size given to MathLive's layout (SLOT). */
+    /* An empty slot: a light-blue block on the baseline, as laid out (see layout.js), drawn a little
+       narrower so that a fraction bar reaches past it; deeper blue with the caret in it. */
     .vt-slot {
       display: inline-block; vertical-align: baseline; overflow: hidden; box-sizing: border-box;
       width: ${SLOT.width}em; height: ${SLOT.height}em;
-      /* Drawn a little narrower than it lays out, so a fraction bar reaches past it. */
       color: transparent !important;
       background: linear-gradient(var(--vt-slot), var(--vt-slot)) center / 80% 100% no-repeat !important;
     }
     .ML__focused .vt-slot.vt-slot-active { background-image: linear-gradient(var(--vt-slot-active), var(--vt-slot-active)) !important; }
     .vt-slot-selected .ML__selection { display: none !important; }
-    /* The caret spans its row, as AxMath's: from the row's top to its bottom as laid out, in em of
-       the row's size (--vt-row-height above the baseline, --vt-row-depth below it; see drawCaret), so
-       after \frac{}{} or ∫ it is as tall as they are. It is drawn out of the flow from MathLive's mark,
-       an empty box on the baseline, so that its size moves nothing. It is at least as tall as for a
-       row of letters: outside every structure it extends above and below them; inside one it stays
-       below an overline instead of extending through the decoration. The sizes scale with the local
-       font size, including scripts. (MathLive's own rules come later: two classes take precedence.) */
+    /* The caret spans its row as AxMath's: --vt-row-height above the baseline, --vt-row-depth below
+       (see drawCaret), at least as for a row of letters, and inside a structure below an overline.
+       Drawn out of the flow from MathLive's empty mark on the baseline, it moves nothing. */
     .ML__caret, .ML__text-caret { display: inline-block; position: relative; }
     .ML__content .ML__caret::after, .ML__content .ML__text-caret::after {
       --vt-above: max(.805em, var(--vt-row-height, 0em));
@@ -966,12 +838,11 @@
       --vt-above: max(.56em, var(--vt-row-height, 0em));
       --vt-below: max(.1em, var(--vt-row-depth, 0em));
     }
-    /* In a slot the caret stands a little left, clear of the last character. Right after a structure it
-       stands at the structure's edge: moved right, it would cover what follows (∫, a closing bracket or ⟩). */
+    /* In a slot, clear of the last character; right after a structure, at its edge (not over what follows). */
     .vt-inside-structure .ML__caret::after { left: -.08em; }
     .vt-inside-structure.vt-after-structure .ML__caret::after { left: -.045em; }
     .vt-slot-selected .ML__caret::after { display: none; }
-    /* The lower caret along the bottom of the caret's row (see drawCaret), blinking with the caret. */
+    /* The lower caret, along the bottom of the caret's row (see drawCaret). */
     .vt-caret-row {
       position: absolute; pointer-events: none; visibility: hidden;
       height: max(1px, .04em); background: var(--vt-caret);
@@ -979,31 +850,41 @@
     }
     .ML__focused .vt-caret-row { visibility: visible; }
     .vt-match { background: var(--bracket-match); border-radius: 2px; }
-    /* A selection with scripts is drawn by us (see drawScriptSelection), MathLive's being too large. */
+    /* A selection holding scripts is drawn by drawScriptSelection. */
     .vt-own-selection .ML__selection { display: none !important; }
     .ML__content { position: relative; isolation: isolate; }
     .vt-selection { position: absolute; pointer-events: none; background: var(--selection-background-color); z-index: -1; }
-    /* After ⌘A every line shows its selection, also the lines without focus. */
+    /* A selection across lines shows in the lines without focus too. */
     .vt-all-selected .ML__selection { background: var(--selection-background-color) !important; }
-    /* A caret inside the slot that has it, at the block's left edge. */
+    /* The caret in an empty slot, at the block's left edge. */
     .vt-slot-active { position: relative; }
     .ML__focused .vt-slot-active::after {
       content: ''; position: absolute; left: 14%; top: 8%; bottom: 8%; width: max(1.5px, .055em);
       background: var(--vt-caret); animation: vt-caret-blink 1.06s step-end infinite;
     }
-    /* Carets blink by hiding, not by fading as MathLive's do: WebKit draws an element whose opacity is
-       animated in a layer of its own, and what touches it in a layer cut to its box, so the hook of an
-       ∫ just after the caret at the start of a line, which reaches past the ∫'s box, was cut off. */
+    /* Carets blink by hiding, not fading as MathLive's do: WebKit draws an element with animated
+       opacity in a layer of its own, which cut off the hook of an ∫ right after the caret. */
     @keyframes vt-caret-blink { 50% { visibility: hidden; } }
-      /* Text is shaded only while the caret types text in it (see markTextMode). */
+    /* Text is shaded only while the caret types text in it (see markTextMode). */
     .ML__container:not(.vt-text-mode) .ML__text { background: transparent !important; }
   `;
 
+  /** The box around the elements drawn with a size, or null. */
+  function boundsOf(elements) {
+    let box = null;
+    for (const element of elements) {
+      const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
+      if (!width || !height) continue;
+      box = box ? { left: Math.min(box.left, left), top: Math.min(box.top, top), right: Math.max(box.right, right),
+        bottom: Math.max(box.bottom, bottom) } : { left, top, right, bottom };
+    }
+    return box;
+  }
+
   /**
-   * MathLive draws a selection as boxes around its elements' frames; consecutive scripts share one
-   * frame, so a selected a_{}^{} followed by more scripts looked as wide and tall as all of them.
-   * When a selection holds scripts, each selected element is drawn instead as the union of the
-   * glyphs and slots it is made of.
+   * MathLive draws a selection around its elements' frames, and consecutive scripts share one: a
+   * selected a_{}^{} followed by more scripts looked as large as all of them. A selection holding
+   * scripts is drawn instead as one box per element, around the glyphs and slots it is made of.
    */
   function drawScriptSelection(field) {
     const container = field.shadowRoot?.querySelector('.ML__container');
@@ -1011,50 +892,36 @@
     if (!container || !content) return;
     for (const old of content.querySelectorAll('.vt-selection')) old.remove();
     const model = fieldModel(field);
-    const shown = model && !model.selectionIsCollapsed && !model.selectionIsPlaceholder &&
-      (field.hasFocus() || container.classList.contains('vt-all-selected'));
-    const [start, end] = shown ? [...model.selection.ranges[0]].sort((a, b) => a - b) : [0, 0];
-    const last = shown ? model.at(end) : null;
+    const shown = model && hasSelection(model) && (field.hasFocus() || container.classList.contains('vt-all-selected'));
+    const [start, end] = shown ? selectionRange(model) : [0, 0];
     const selected = [];
-    // Offsets visit children before their owner: start + 1 can be inside a selected group
-    // or script. Walk siblings backward from the end to recover the selected row's atoms.
-    for (let atom = last; atom && atom.type !== 'first' && model.offsetOf(atom) > start; atom = atom.leftSibling) {
-      selected.push(atom);
+    // Offsets visit children before their owner, so start + 1 can be inside a selected group:
+    // the row's selected atoms are the siblings back from the end.
+    for (let atom = shown ? model.at(end) : null; atom && atom.type !== 'first' && model.offsetOf(atom) > start; atom = atom.leftSibling) {
+      selected.unshift(atom);
     }
-    selected.reverse();
     if (selected.length && atomRange(model, selected[0])[0] !== start) selected.length = 0;
     const own = selected.some(atom => isScripts(atom) || (atom.children ?? []).some(isScripts));
     if (container.classList.contains('vt-own-selection') !== own) container.classList.toggle('vt-own-selection', own);
     if (!own) return;
     const origin = content.getBoundingClientRect();
     for (const atom of selected) {
-      let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-      for (const part of [atom, ...(atom.children ?? [])]) {
-        if (part.type === 'first' || !part.id) continue;
-        // Group/script frames can also span following scripts. Their contents supply the
-        // visible bounds without including the unselected structure to the right.
-        if ((part.type === 'group' || isScripts(part)) && part.children?.length) continue;
-        for (const element of content.querySelectorAll(`[data-atom-id="${part.id}"]`)) {
-          const box = element.getBoundingClientRect();
-          if (!box.width || !box.height) continue;
-          left = Math.min(left, box.left); top = Math.min(top, box.top);
-          right = Math.max(right, box.right); bottom = Math.max(bottom, box.bottom);
-        }
-      }
-      if (left === Infinity) continue;
-      const mark = document.createElement('span');
-      mark.className = 'vt-selection';
-      mark.style.cssText = `left:${left - origin.left}px;top:${top - origin.top}px;width:${right - left}px;height:${bottom - top}px`;
+      // A group's or scripts' frame can span the scripts after it: their contents give the bounds.
+      const parts = [atom, ...(atom.children ?? [])].filter(part => part.type !== 'first' && part.id &&
+        !((part.type === 'group' || isScripts(part)) && part.children?.length));
+      const box = boundsOf(parts.flatMap(part => [...content.querySelectorAll(`[data-atom-id="${part.id}"]`)]));
+      if (!box) continue;
+      const mark = h('span', { className: 'vt-selection' });
+      mark.style.cssText = `left:${box.left - origin.left}px;top:${box.top - origin.top}px;width:${box.right - box.left}px;height:${box.bottom - box.top}px`;
       content.append(mark);
     }
   }
 
   /**
-   * The row holding the caret, where AxMath draws its two-dimensional caret: `metrics`, its height and
-   * depth as laid out (see measureRows), and `atoms`, those the lower caret underlines. A row is a slot
-   * (an integrand, a numerator, a script, a cell, the part between two \middle bars) or, at top level,
-   * the whole line. As in AxMath there is no lower caret at the start of a row. With a selection, or in
-   * an empty slot (its placeholder is selected), there is no caret at all.
+   * The row holding the caret: `metrics`, its extent as laid out, and `atoms`, those the lower caret
+   * underlines. A row is a slot (an integrand, a numerator, a script, a cell, the part between two
+   * \middle bars) or the line. As in AxMath there is no lower caret at a row's start, and no caret
+   * with a selection or in an empty slot.
    */
   function caretRow(model) {
     if (!model?.selectionIsCollapsed) return null;
@@ -1066,11 +933,9 @@
   }
 
   /**
-   * AxMath's two-dimensional caret: the caret spans its row from top to bottom (after \frac{}{} it is
-   * as tall as the fraction), and a line along the row's bottom, as wide as the row, blinks with it.
-   * The line tells apart places the caret alone does not, such as \int{f(x)\,dx|} (at the end of the
-   * integrand: the line is under f(x)dx) and \int{f(x)\,dx}| (after the integral: under the whole
-   * line, ∫ included).
+   * AxMath's two-dimensional caret: the caret spans its row (after \frac{}{} it is as tall as the
+   * fraction), and a line along the row's bottom blinks with it, which tells \int{f(x)\,dx|} (the
+   * line under f(x)dx) from \int{f(x)\,dx}| (under the whole line, ∫ included).
    */
   function drawCaret(field) {
     const content = field.shadowRoot?.querySelector('.ML__content');
@@ -1087,42 +952,30 @@
         for (const part of [atom, ...(atom.children ?? [])]) if (part.type !== 'first' && part.id) ids.add(String(part.id));
       }
     }
-    let left = Infinity, right = -Infinity;
-    if (ids.size) {
-      for (const element of content.querySelectorAll('[data-atom-id]')) {
-        if (!ids.has(element.dataset.atomId)) continue;
-        const box = element.getBoundingClientRect();
-        if (!box.width || !box.height) continue;
-        left = Math.min(left, box.left); right = Math.max(right, box.right);
-      }
-    }
+    const box = ids.size ? boundsOf([...content.querySelectorAll('[data-atom-id]')].filter(element => ids.has(element.dataset.atomId))) : null;
     let mark = content?.querySelector(':scope > .vt-caret-row');
-    if (left === Infinity) { mark?.remove(); return; }
+    if (!box) { mark?.remove(); return; }
     if (!mark) {
-      mark = document.createElement('span');
-      mark.className = 'vt-caret-row';
+      mark = h('span', { className: 'vt-caret-row' });
       content.append(mark);
       // In step with the caret, also when the caret was drawn before the line.
       const caretBlink = caret.getAnimations?.({ subtree: true }).find(animation => animation.animationName === 'vt-caret-blink');
       const blink = mark.getAnimations?.()[0];
       if (blink && caretBlink?.startTime != null) blink.startTime = caretBlink.startTime;
     }
-    // At the caret's foot, the row's bottom: MathLive's mark is on the baseline, the caret below it.
+    // At the caret's foot (MathLive's mark is on the baseline), in em, which zooming keeps in place.
     const bottom = caret.getBoundingClientRect().bottom - parseFloat(getComputedStyle(caret, '::after').bottom);
-    // In em, which zooming (a new font size, drawn without MathLive drawing again) keeps in place.
     const origin = content.getBoundingClientRect();
     const size = parseFloat(getComputedStyle(content).fontSize);
     const at = value => em(value / size);
-    mark.style.cssText = `left:${at(left - origin.left)};top:${at(bottom - origin.top)};width:${at(right - left)}`;
+    mark.style.cssText = `left:${at(box.left - origin.left)};top:${at(bottom - origin.top)};width:${at(box.right - box.left)}`;
   }
 
-  /** Marks placeholder glyphs and the caret outside a structure for the stylesheet above. */
+  /** Classes for the stylesheet: slots, the caret's place, text mode. (WebKit doesn't update :has() in MathLive's shadow root.) */
   function tagSlots(field) {
-    // "Active" only when the selection is exactly one slot, not a larger selection containing slots.
     const model = fieldModel(field);
-    const slotSelected = !!model?.selectionIsPlaceholder;
+    const slotSelected = !!model?.selectionIsPlaceholder; // Exactly one slot, not a selection holding slots.
     const here = model?.selectionIsCollapsed ? model.at(model.position) : null;
-    // A class rather than :has(), which WebKit does not re-evaluate inside MathLive's shadow root.
     const container = field.shadowRoot.querySelector('.ML__container');
     container?.classList.toggle('vt-slot-selected', slotSelected);
     container?.classList.toggle('vt-inside-structure', !!(here?.parent && !here.parent.isRoot));
@@ -1136,9 +989,7 @@
   }
 
   /** Text (\text{…}) is shaded only while the caret types text, so leaving it (see crossTextEdge) shows. */
-  function markTextMode(field) {
-    field.shadowRoot?.querySelector('.ML__container')?.classList.toggle('vt-text-mode', field.mode === 'text');
-  }
+  const markTextMode = field => field.shadowRoot?.querySelector('.ML__container')?.classList.toggle('vt-text-mode', field.mode === 'text');
 
   async function createField({ scratch = false, before = null } = {}) {
     const field = new MathfieldElement();
@@ -1155,12 +1006,11 @@
         syncFromField();
       });
       field.addEventListener('selection-change', () => {
-        // While a selection spans lines, MathLive may still move the selection of the line it captured
-        // the drag in (above the line, its hit test can fall back on the anchor and collapse it):
-        // the spanning selection is shown again once MathLive is done.
         requestAnimationFrame(updateMatches); // Brackets beside the caret.
         if (field === mathfield) revealCaret();
-        if (allSelected) { requestAnimationFrame(() => { if (allSelected) paintSpan(); }); return; }
+        // MathLive may still move the selection of the line it captured a drag in: the selection
+        // across lines is shown again once it is done.
+        if (span) { requestAnimationFrame(() => { if (span) paintSpan(); }); return; }
         if (composing?.mode === 'math' || field !== mathfield || restoringPlaceholders) return;
         if (restorePlaceholders()) syncFromField();
         selectAdjacentPlaceholder();
@@ -1177,29 +1027,25 @@
     field.mathModeSpace = '\\,\\,'; // Space, as classic editors write it.
     field.inlineShortcuts = INLINE_SHORTCUTS;
     field.macros = { ...field.macros, vtraw: RAW_MACRO };
-    // A typed / is a slash, as in classic editors; MathLive would make it a fraction.
+    // A typed / is a slash, as in classic editors (MathLive would make a fraction).
     field.keybindings = field.keybindings.filter(binding => !['/', '[NumpadDivide]'].includes(binding.key));
     field.letterShapeStyle = 'tex';
-    if (!scratch) {
-      field.onScrollIntoView = () => { if (field === mathfield) revealCaret(); };
-      const style = document.createElement('style');
-      style.textContent = FIELD_CSS;
-      field.shadowRoot.append(style);
-      // Not again for our own selection boxes and lower caret (they are added to the content).
-      const own = node => node.classList?.contains('vt-selection') || node.classList?.contains('vt-caret-row');
-      new MutationObserver(records => {
-        tagSlots(field);
-        markFences(field);
-        scheduleAlignment();
-        if (records.some(record => ![...record.addedNodes, ...record.removedNodes].every(own) ||
-            (record.type === 'attributes' && !own(record.target)))) {
-          drawScriptSelection(field);
-          drawCaret(field);
-        }
-      })
-        .observe(field.shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
-      styleField(field);
-    }
+    if (scratch) return field;
+    field.onScrollIntoView = () => { if (field === mathfield) revealCaret(); };
+    field.shadowRoot.append(h('style', { textContent: FIELD_CSS }));
+    // Our own selection boxes and lower caret, added to the content, trigger no redraw.
+    const own = node => node.classList?.contains('vt-selection') || node.classList?.contains('vt-caret-row');
+    new MutationObserver(records => {
+      tagSlots(field);
+      markFences(field);
+      scheduleAlignment();
+      if (records.some(record => ![...record.addedNodes, ...record.removedNodes].every(own) ||
+          (record.type === 'attributes' && !own(record.target)))) {
+        drawScriptSelection(field);
+        drawCaret(field);
+      }
+    }).observe(field.shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    styleField(field);
     return field;
   }
 
@@ -1209,7 +1055,7 @@
     return field;
   }
 
-  /** Removes a line. If it has focus, `next` takes it first: MathLive fails to blur a detached field. */
+  /** Removes a line; if it has focus, `next` takes it first (MathLive fails to blur a detached field). */
   function removeLine(field, next) {
     if (field.hasFocus() && next) next.focus();
     lines.splice(lines.indexOf(field), 1);
@@ -1219,14 +1065,13 @@
   }
 
   /**
-   * Replaces one line's contents. MathLive 0.109 can keep invisible empty-group atoms across
-   * setValue() after some insertions; when the result differs from a clean field's, the line's
-   * element is rebuilt.
+   * Replaces a line's contents. MathLive 0.109 can keep invisible empty groups across setValue()
+   * after some insertions: when the result differs from a clean field's, the line is rebuilt.
    */
   async function setLineValue(index, latex) {
     const field = lines[index];
     const options = { silenceNotifications: true, format: 'latex', mode: 'math' };
-    field.mode = 'math'; // Leave text mode, e.g. after inserting \text{}.
+    field.mode = 'math'; // Leaves text mode, as after inserting \text{}.
     field.setValue(latex, options);
     scratchField.setValue(latex, options);
     if (field.getValue('latex') === scratchField.getValue('latex')) return field;
@@ -1236,23 +1081,22 @@
     fresh.setValue(latex, options);
     lines[index] = fresh;
     if (mathfield === field) mathfield = fresh;
-    if (hadFocus) fresh.focus(); // Focus moves before the old element is removed.
+    if (hadFocus) fresh.focus(); // Before the old line goes.
     field.remove();
     return fresh;
   }
 
   /** Shows `latex` (lines separated by newlines) in the editor. */
   async function setDocumentLatex(latex) {
-    if (composing?.mode === 'math') closeComposition({ keepPreedit: true }); // The content is replaced anyway.
-    setAllSelected(false);
+    if (composing?.mode === 'math') closeComposition({ keepPreedit: true }); // Replaced anyway.
+    endSpan();
     const parts = splitLines(cleanLatex(latex));
     loading = true;
     try {
       while (lines.length < parts.length) await insertLine(lines.length);
       while (lines.length > parts.length) removeLine(lines.at(-1), lines.at(-2));
       for (let index = 0; index < parts.length; index += 1) {
-        const field = await setLineValue(index, parts[index]);
-        restorePlaceholders(field); // Empty slots ({}) in the loaded LaTeX get their boxes.
+        restorePlaceholders(await setLineValue(index, parts[index])); // Empty slots ({}) get their blocks.
       }
     } finally {
       loading = false;
@@ -1260,269 +1104,114 @@
     if (!lines.includes(mathfield)) mathfield = lines[0];
   }
 
-  /** The document as LaTeX: one line per equation line, with \\ on a line of its own between them. */
-  function documentLatex() {
-    return lines.map(field => withoutPlaceholders(portableLatex(field.getValue('latex')))).join(LINE_BREAK);
-  }
-
-  /** Empty slots are an editing aid; in LaTeX they are empty groups, as classic editors write them. */
-  function withoutPlaceholders(latex) {
-    return latex
-      .replace(/\{\\placeholder\{\}\}/g, '{}')
-      // Between \left, \middle and \right an empty slot is simply empty.
-      .replace(/\\placeholder\{\}(?=\s*\\(?:right|middle)(?![a-zA-Z]))/g, '')
-      .replace(/\\placeholder\{\}/g, '{}');
-  }
-
-  /** Rewrites MathLive output that standard LaTeX (and MathJax) rejects, e.g. `\middle{|}` or `\bm`. */
-  /** Raw text left in the equation (see isRaw) as literal upright text, for copied LaTeX. */
-  const literalRaw = latex => latex.replace(/\\vtraw(?![a-zA-Z])/g, '\\mathrm');
-
-  function portableLatex(latex) {
-    return latex
-      .replace(/\\bm(?![a-zA-Z])/g, '\\boldsymbol')
-      // MathLive's insert wraps an operator name's letters in \mathrm: \operatorname{\mathrm{tr}}.
-      .replace(/\\operatorname\{\\mathrm\{([^{}]*)\}\}/g, '\\operatorname{$1}')
-      // MathLive's own commands for d, e, i and j.
-      .replace(/\\differentialD(?![a-zA-Z])/g, '\\mathrm{d}').replace(/\\capitalDifferentialD(?![a-zA-Z])/g, '\\mathrm{D}')
-      .replace(/\\exponentialE(?![a-zA-Z])/g, '\\mathrm{e}').replace(/\\imaginaryI(?![a-zA-Z])/g, '\\mathrm{i}')
-      .replace(/\\imaginaryJ(?![a-zA-Z])/g, '\\mathrm{j}')
-      .replace(/\\doubleprime(?![a-zA-Z])/g, '\\prime\\prime')
-      .replace(/\\middle\{(\\[a-zA-Z]+|\\?[^{}\s])\}/g,
-        (_, delimiter) => `\\middle${delimiter}${/^\\[a-zA-Z]+$/.test(delimiter) ? ' ' : ''}`);
-  }
+  /** The document as LaTeX: one line per equation line, \\ on a line of its own between them. */
+  const documentLatex = () => lines.map(field => withoutPlaceholders(portableLatex(field.getValue('latex')))).join(LINE_BREAK);
 
   // ---------------------------------------------------------------- structural editing
   //
-  // Classic equation-editor behavior on top of MathLive: empty slots keep their placeholder,
-  // Backspace in an empty slot selects its structure (a second Backspace deletes it), Tab walks the
-  // slots, the arrow keys move between slots and lines, and Return starts a new line. These use
-  // MathLive's internal model (the bundled version is pinned); each degrades to MathLive's default.
+  // Classic equation-editor behavior on MathLive's internal model (the bundled version is pinned):
+  // empty slots keep a placeholder, Backspace selects a structure before deleting it, Tab walks the
+  // slots, the arrows move between slots and lines, Return starts a line.
 
   const SCRIPT_BRANCHES = ['superscript', 'subscript'];
   const LARGE_OPERATORS = new Set(['extensible-symbol', 'mop', 'operator']);
-  let restoringPlaceholders = false;
-  let PlaceholderAtom = null;
+  let restoringPlaceholders = false; // Our own model changes, which the handlers ignore.
+  let Placeholder = null; // MathLive's class of empty slots (see VTLayout.install).
 
   function fieldModel(field = mathfield) {
     const model = field?._mathfield?.model;
     return model && typeof model.offsetOf === 'function' && model.root ? model : null;
   }
 
-  function placeholderClass() {
-    if (!PlaceholderAtom && scratchField) {
-      scratchField.setValue('\\placeholder{}', { silenceNotifications: true });
-      PlaceholderAtom = scratchField._mathfield?.model?.root?.body?.find(atom => atom.type === 'placeholder')?.constructor ?? null;
-      if (PlaceholderAtom) sizeSlots(PlaceholderAtom);
-    }
-    return PlaceholderAtom;
-  }
-
-  /**
-   * MathLive sets \begin{array} on the baseline of its first row (as if it were array[t]) and pads
-   * it like a bordered table, so in \left(…\right) the rows sit low inside oversized brackets.
-   * TeX, MathJax and classic editors center an array on the math axis like a matrix: it is laid out
-   * as one (the document and its LaTeX are unchanged).
-   */
-  function centerArrays() {
-    scratchField.setValue('\\begin{array}{c}x\\end{array}', { silenceNotifications: true });
-    const ArrayAtom = fieldModel(scratchField)?.root.body.find(atom => atom.type === 'array')?.constructor;
-    if (!ArrayAtom) return;
-    const render = ArrayAtom.prototype.render;
-    ArrayAtom.prototype.render = function (context) {
-      if (this.environmentName !== 'array') return render.call(this, context);
-      const saved = [this.environmentName, this.leftDelim, this.rightDelim];
-      this.environmentName = 'matrix';
-      if (!this.leftDelim) [this.leftDelim, this.rightDelim] = ['.', '.'];
-      try {
-        return render.call(this, context);
-      } finally {
-        [this.environmentName, this.leftDelim, this.rightDelim] = saved;
-      }
-    };
-  }
-
-  /**
-   * A fraction is as tall as its numerator and as deep as its denominator, so each character typed in
-   * one that is taller or deeper than the one before (a, then b, g, a bracket, raw text's \) moved the
-   * whole line up and down. As in classic editors, the numerator and denominator are laid out at least
-   * as tall and deep as a bracket (FRACTION_ROW, in em): ordinary characters move nothing.
-   */
-  const FRACTION_ROW = { height: 0.75, depth: 0.25 };
-  function steadyFractions() {
-    scratchField.setValue('\\frac{x}{y}', { silenceNotifications: true });
-    const Genfrac = fieldModel(scratchField)?.root.body.find(atom => atom.type === 'genfrac')?.constructor;
-    const Atom = Genfrac && Object.getPrototypeOf(Genfrac);
-    if (typeof Atom?.createBox !== 'function') return;
-    // The fraction being laid out makes its numerator, then its denominator (then maybe scripts).
-    let rows = 0;
-    const createBox = Atom.createBox;
-    Atom.createBox = function (...args) {
-      const row = rows > 0;
-      const pending = rows;
-      rows = 0; // Not what the row holds.
-      try {
-        const box = createBox.apply(this, args);
-        if (row && box) {
-          const scale = box.scale || 1;
-          box.height = Math.max(box.height / scale, FRACTION_ROW.height);
-          box.depth = Math.max(box.depth / scale, FRACTION_ROW.depth);
-        }
-        return box;
-      } finally {
-        rows = row ? pending - 1 : pending;
-      }
-    };
-    const render = Genfrac.prototype.render;
-    Genfrac.prototype.render = function (context) {
-      const outer = rows;
-      rows = 2;
-      try {
-        return render.call(this, context);
-      } finally {
-        rows = outer;
-      }
-    };
-  }
-
-  /**
-   * Notes the height and depth of every row as laid out, for the caret, which spans its row (see
-   * drawCaret). MathLive lays out a row (the atoms of a slot, or of a whole line, led by their 'first'
-   * atom) as one box; its size before scaling is in em of the row's own size, as the caret drawn in it
-   * measures. Installed after steadyFractions, to see the rows of fractions as they make them.
-   */
-  const rowMetrics = new WeakMap(); // A row's first atom → { height, depth }.
-  function measureRows() {
-    const Atom = fieldModel(scratchField)?.root.body[0]?.constructor;
-    if (typeof Atom?.createBox !== 'function') return;
-    const createBox = Atom.createBox;
-    Atom.createBox = function (...args) {
-      const box = createBox.apply(this, args);
-      const [, atoms] = args;
-      if (box && Array.isArray(atoms) && atoms[0]?.type === 'first') {
-        const scale = box.scale || 1;
-        rowMetrics.set(atoms[0], { height: box.height / scale, depth: box.depth / scale });
-      }
-      return box;
-    };
-  }
-
-  /**
-   * MathLive draws \cancel, \bcancel and \xcancel short and low: their line is drawn in a box padded
-   * by \fboxsep that ends up below the cancelled content instead of around it. They are drawn as
-   * MathJax draws them (and so the exports): corner to corner of the content padded by CANCEL_PAD on
-   * each side, the padding taking room as there.
-   */
-  const CANCEL_PAD = 0.2; // em
-  function drawCancels() {
-    scratchField.setValue('\\cancel{x}', { silenceNotifications: true });
-    const Enclose = fieldModel(scratchField)?.root.body.find(atom => atom.type === 'enclose')?.constructor;
-    if (!Enclose) return;
-    const render = Enclose.prototype.render;
-    const number = value => String(Math.round(value * 1000) / 1000); // In em (MathLive's line() takes a number as %).
-    Enclose.prototype.render = function (context) {
-      const box = render.call(this, context);
-      const notations = Object.keys(this.notation ?? {}).filter(key => this.notation[key]);
-      const [overlay, body] = box?.children ?? [];
-      if (!notations.length || !notations.every(key => /^(up|down)diagonalstrike$/.test(key)) || !overlay?.svgOverlay || !body) return box;
-      const { width, height, depth } = body;
-      const [w, h] = [width + 2 * CANCEL_PAD, height + depth + 2 * CANCEL_PAD];
-      // The overlay spans the padded content. It is placed from a strip on the baseline as wide as the
-      // content and taking no room: where the content's box starts above the baseline is up to the
-      // browser, and MathLive's widths can be too large (a fraction's is).
-      overlay.width = w;
-      overlay.height = height + CANCEL_PAD;
-      overlay.depth = depth + CANCEL_PAD;
-      for (const [property, value] of [['left', `${-CANCEL_PAD}em`], ['top', `${number(-height - CANCEL_PAD)}em`],
-        ['width', `calc(100% + ${2 * CANCEL_PAD}em)`], ['height', `${number(h)}em`]]) overlay.setStyle(property, value);
-      overlay.svgOverlay = (this.notation.updiagonalstrike ? this.line('0', number(h), number(w), '0') : '') +
-        (this.notation.downdiagonalstrike ? this.line('0', '0', number(w), number(h)) : '');
-      overlay.svgStyle = `${overlay.svgStyle ?? ''} preserveAspectRatio="none"`;
-      const baseline = new overlay.constructor([overlay], { type: 'ignore' });
-      for (const [property, value] of [['display', 'inline-block'], ['position', 'relative'], ['width', '100%'],
-        ['margin-right', '-100%'], ['height', '0'], ['vertical-align', 'baseline']]) baseline.setStyle(property, value);
-      baseline.parent = box;
-      box.children[0] = baseline;
-      delete body.cssProperties?.width;
-      delete box.cssProperties?.height;
-      box.width = width;
-      box.hasExplicitWidth = false; // The content's own width.
-      box.height = height + CANCEL_PAD;
-      box.depth = depth + CANCEL_PAD;
-      box.left = CANCEL_PAD;
-      box.right = CANCEL_PAD;
-      return box;
-    };
-  }
-
-  /**
-   * MathLive lays out an empty slot with the fallback metrics of its ▢ glyph: 0.8em wide and 0.2em
-   * below the baseline, which makes empty structures wider and taller than filled ones (the
-   * expression jumps when the first character goes in). Slots get the size of a classic editor's:
-   * a narrow block on the baseline, as tall as a letter with an ascender. The block is drawn so from
-   * the start (.vt-slot): MathLive measures its selection as soon as it renders, and with the glyph's
-   * own width a selection after an empty slot was drawn beside what it selected.
-   */
-  function sizeSlots(Placeholder) {
-    const render = Placeholder.prototype.render;
-    Placeholder.prototype.render = function (context) {
-      const box = render.call(this, context);
-      box.height = SLOT.height;
-      box.depth = 0;
-      box.width = SLOT.width;
-      box.classes = `${box.classes ?? ''} vt-slot`;
-      return box;
-    };
-  }
-
   const sameBranch = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const inBranch = (atom, owner, branch) => atom.parent === owner && sameBranch(atom.parentBranch, branch);
   const branchAtoms = (atom, branch) => { try { return atom.branch(branch) ?? []; } catch (_) { return []; } };
   const isMiddle = atom => atom?.type === 'delim' && atom.command === '\\middle';
+  const hasMiddle = atom => atom?.type === 'leftright' && branchAtoms(atom, 'body').some(isMiddle);
+  const hasNoAtoms = (atom, branch) => branchAtoms(atom, branch).every(child => child.type === 'first');
   const isSlotEmpty = (atom, branch) => branchAtoms(atom, branch)
     .every(child => child.type === 'first' || child.type === 'placeholder' || isMiddle(child));
+  const isStructure = atom => !!atom && atom.type !== 'first' && (atom.branches?.length ?? 0) > 0;
+  const hasOwnSlots = atom => (atom.branches ?? []).some(branch => !SCRIPT_BRANCHES.includes(branch));
+  /** Scripts that MathLive keeps as an atom of their own after the base (x, then ^{2}). */
+  const isScripts = atom => atom?.type === 'subsup';
+  /** Structures whose slots are above one another, which ← and → leave from either slot, as in AxMath. */
+  const leftSideways = atom => isScripts(atom) || atom?.type === 'genfrac';
 
   /**
-   * In \left…\middle…\right each \middle separates two slots of one branch. Returns the atoms of
-   * the slot holding `atom` (where `atom` is the atom before the caret: \middle or the branch start
-   * begins a slot) and the boundary atom before it.
+   * In \left…\middle…\right each \middle separates two slots of one branch: the atoms of the slot
+   * holding `atom` (the atom before the caret) and the boundary before them (\middle or the start).
    */
   function segmentAt(atom) {
     const siblings = branchAtoms(atom.parent, atom.parentBranch);
     let index = siblings.indexOf(atom);
     while (index > 0 && !isMiddle(siblings[index]) && siblings[index].type !== 'first') index -= 1;
-    const boundary = siblings[index];
     const atoms = [];
     for (let next = index + 1; next < siblings.length && !isMiddle(siblings[next]); next += 1) atoms.push(siblings[next]);
-    return { boundary, atoms };
+    return { boundary: siblings[index], atoms };
   }
 
-  const hasMiddle = atom => atom?.type === 'leftright' && branchAtoms(atom, 'body').some(isMiddle);
-  const hasNoAtoms = (atom, branch) => branchAtoms(atom, branch).every(child => child.type === 'first');
+  /** The atom before the caret, or the selected placeholder. */
+  const caretAtom = model => (model.selectionIsPlaceholder ? model.at(Math.max(...model.selection.ranges[0])) : model.at(model.position));
 
-  /** The atom at the caret, or the selected placeholder. */
-  function caretAtom(model) {
-    const [start, end] = model.selection.ranges[0];
-    return model.selectionIsPlaceholder ? model.at(Math.max(start, end)) : model.at(model.position);
+  /** The operand of ∑ or ∫: a braced group (\sum_{}^{}{}), or in older documents an empty slot. */
+  function operandOf(atom) {
+    const next = atom?.rightSibling;
+    if (next?.type === 'placeholder') return LARGE_OPERATORS.has(atom?.type) ? next : null;
+    return next?.type === 'group' && atom?.type === 'extensible-symbol' ? next : null; // Not \lim, \sin.
   }
 
+  /** The operator whose operand `group` is, or null. */
+  const operatorOf = group => (group?.type === 'group' && operandOf(group.leftSibling) === group ? group.leftSibling : null);
+
+  /** The offsets around an atom (an operator with its operand). */
+  const atomRange = (model, atom) => [model.offsetOf(atom) - (atom.children?.length ?? 0) - 1, model.offsetOf(operandOf(atom) ?? atom)];
+
+  const selectPlaceholderAt = offset => { mathfield.selection = { ranges: [[offset - 1, offset]] }; };
+
+  /** Moves the caret to `offset`, onto an adjacent placeholder so that typing replaces it. */
+  function moveCaretTo(offset) {
+    const model = fieldModel();
+    const next = model.at(offset + 1);
+    if (model.at(offset)?.type === 'placeholder') selectPlaceholderAt(offset);
+    else if (next?.type === 'placeholder' && next.parent === model.at(offset)?.parent) selectPlaceholderAt(offset + 1);
+    else mathfield.position = offset;
+  }
+
+  /** A caret beside an empty slot's placeholder selects it: the slot is one unit. */
+  function selectAdjacentPlaceholder() {
+    const model = fieldModel();
+    if (!model?.selectionIsCollapsed) return;
+    const here = model.at(model.position);
+    if (here?.type === 'placeholder') selectPlaceholderAt(model.position);
+    else if (here?.rightSibling?.type === 'placeholder') selectPlaceholderAt(model.offsetOf(here.rightSibling));
+  }
+
+  /** Tells MathLive the model was changed, then runs `after`, ignored by our handlers. */
+  function quietly(model, after) {
+    restoringPlaceholders = true;
+    try {
+      model.contentDidChange({ inputType: 'insertText' });
+      after?.();
+    } finally {
+      restoringPlaceholders = false;
+    }
+    return true;
+  }
+
+  /** The slot whose placeholder is selected in `field`, if it has the caret. */
+  const selectedSlot = (field, model) => (field === mathfield && model.selectionIsPlaceholder ? caretAtom(model) : null);
+
   /**
-   * Puts a placeholder into every empty slot of `field` (an empty `{}` group counts as a slot,
-   * except the base of a prescript). The caret keeps its place; in an empty slot it selects the
-   * new placeholder. Returns true if anything changed.
-   */
-  /**
-   * The operand of ∑ or ∫ (MathLive's extensible symbols) is a braced group, as in classic editors (\sum_{}^{}{}), so it keeps its
-   * extent once filled. MathLive reduces a group holding only a placeholder to the bare placeholder;
-   * this puts such an operand back into a group. Returns true if anything changed.
+   * Puts the operand of ∑ or ∫ back into its braces, so that it keeps its extent once filled:
+   * MathLive reduces a group holding only a placeholder to the placeholder.
    */
   function groupOperands(field = mathfield) {
     const model = fieldModel(field);
-    const Placeholder = placeholderClass();
     if (!model || !Placeholder || restoringPlaceholders) return false;
     const bare = model.atoms.filter(atom => atom.type === 'placeholder' && atom.leftSibling?.type === 'extensible-symbol');
     if (!bare.length) return false;
-    const [start, end] = model.selection.ranges[0];
-    const selected = field === mathfield && model.selectionIsPlaceholder ? model.at(Math.max(start, end)) : null;
+    const selected = selectedSlot(field, model);
     let select = null;
     for (const placeholder of bare) {
       scratchField.setValue('{x}', { silenceNotifications: true });
@@ -1539,20 +1228,10 @@
       if (placeholder === selected) select = inner;
     }
     scratchField.position = 0; // Its group was taken: a caret past its end would fail to draw.
-    restoringPlaceholders = true;
-    try {
-      model.contentDidChange({ inputType: 'insertText' });
-      if (select) selectPlaceholderAt(model.offsetOf(select));
-    } finally {
-      restoringPlaceholders = false;
-    }
-    return true;
+    return quietly(model, () => { if (select) selectPlaceholderAt(model.offsetOf(select)); });
   }
 
-  /**
-   * {a_{1}^{2}}_{3}: a group holding a scripted base, followed by scripts. As in classic editors the
-   * row is flat — a, its scripts, the next scripts — so the group's contents take its place.
-   */
+  /** {a_{1}^{2}}_{3}: the group goes, as classic editors keep the row flat (a, its scripts, the next ones). */
   function flattenScriptGroups(field) {
     const model = fieldModel(field);
     const groups = model.atoms.filter(atom => atom.type === 'group' && isScripts(atom.rightSibling) &&
@@ -1567,149 +1246,117 @@
       }
       group.parent.removeChild(group);
     }
-    restoringPlaceholders = true;
-    try {
-      model.contentDidChange({ inputType: 'insertText' });
-    } finally {
-      restoringPlaceholders = false;
-    }
-    return true;
+    return quietly(model);
   }
 
-  /**
-   * An empty matrix cell is written {} and comes back as an empty group, so what is typed there
-   * would stay braced ({a}\\ {b}); such a cell is given a plain slot instead.
-   */
+  /** An empty matrix cell, written {}, comes back as a group that would brace what is typed: it gets a slot. */
   function ungroupCells(field = mathfield) {
     const model = fieldModel(field);
-    const Placeholder = placeholderClass();
     if (!model || !Placeholder || restoringPlaceholders) return false;
     const empty = model.atoms.filter(atom => atom.type === 'group' && atom.parent?.type === 'array' &&
       Array.isArray(atom.parentBranch) && !atom.branches.some(branch => SCRIPT_BRANCHES.includes(branch)) &&
       isSlotEmpty(atom, 'body') && branchAtoms(atom.parent, atom.parentBranch).length === 2);
     if (!empty.length) return false;
-    const [start, end] = model.selection.ranges[0];
-    const selected = field === mathfield && model.selectionIsPlaceholder ? model.at(Math.max(start, end)) : null;
+    const selected = selectedSlot(field, model);
     let select = null;
     for (const group of empty) {
       const slot = new Placeholder();
       if (selected?.parent === group) select = slot;
       group.parent.setCell(group.parentBranch[0], group.parentBranch[1], [slot]);
     }
-    restoringPlaceholders = true;
-    try {
-      model.contentDidChange({ inputType: 'insertText' });
-      if (select) selectPlaceholderAt(model.offsetOf(select));
-    } finally {
-      restoringPlaceholders = false;
-    }
-    return true;
+    return quietly(model, () => { if (select) selectPlaceholderAt(model.offsetOf(select)); });
   }
 
+  /**
+   * Puts a placeholder into every empty slot of `field` (an empty {} too, but not a prescript's base),
+   * and repairs groups (see above). The caret keeps its place, in an empty slot on the new
+   * placeholder. True if anything changed.
+   */
   function restorePlaceholders(field = mathfield) {
     const model = fieldModel(field);
-    const Placeholder = placeholderClass();
     if (!model || !Placeholder || restoringPlaceholders) return false;
     const grouped = flattenScriptGroups(field) | ungroupCells(field) | groupOperands(field);
-    const collapsed = model.selectionIsCollapsed;
-    if (field === mathfield && !collapsed) return grouped;
+    if (field === mathfield && !model.selectionIsCollapsed) return grouped;
     const anchor = model.at(model.position);
     let anchorPlaceholder = null;
     let changed = false;
+    const fill = (atom, after, branch) => {
+      const placeholder = new Placeholder();
+      if (after) atom.addChildAfter(placeholder, after);
+      else atom.addChild(placeholder, branch);
+      changed = true;
+      return placeholder;
+    };
     for (const atom of model.atoms) {
       if (atom.isRoot || atom.mode === 'text' || !atom.branches?.length) continue;
-      // Empty prefix/middle arguments of simplewick are spacing, not editable empty operands.
+      // simplewick's empty first and last arguments are spacing, not operands.
       if (atom.type === 'group' && /^\\[ab]contracted$/.test(atom.parent?.command || '') &&
           [0, 2].includes(atom.parent.body.filter(child => child.type !== 'first').indexOf(atom))) continue;
-      const prescriptBase = atom.type === 'group' && atom.branches.some(branch => SCRIPT_BRANCHES.includes(branch));
-      if (hasMiddle(atom)) {
-        // Each slot between \middle separators gets its own placeholder.
-        const boundaries = branchAtoms(atom, 'body').filter(child => child.type === 'first' || isMiddle(child));
-        for (const boundary of boundaries) {
+      if (hasMiddle(atom)) { // A placeholder for each slot between \middle bars.
+        for (const boundary of branchAtoms(atom, 'body').filter(child => child.type === 'first' || isMiddle(child))) {
           if (segmentAt(boundary).atoms.length) continue;
-          const placeholder = new Placeholder();
-          atom.addChildAfter(placeholder, boundary);
-          changed = true;
+          const placeholder = fill(atom, boundary);
           if (anchor === boundary) anchorPlaceholder = placeholder;
         }
         continue;
       }
+      const prescriptBase = atom.type === 'group' && atom.branches.some(branch => SCRIPT_BRANCHES.includes(branch));
       for (const branch of atom.branches) {
-        if (prescriptBase && branch === 'body') continue;
-        if (!hasNoAtoms(atom, branch)) continue;
-        const placeholder = new Placeholder();
-        atom.addChild(placeholder, branch);
-        changed = true;
-        if (anchor?.type === 'first' && anchor.parent === atom && sameBranch(anchor.parentBranch, branch)) {
-          anchorPlaceholder = placeholder;
-        }
+        if ((prescriptBase && branch === 'body') || !hasNoAtoms(atom, branch)) continue;
+        const placeholder = fill(atom, null, branch);
+        if (anchor?.type === 'first' && inBranch(anchor, atom, branch)) anchorPlaceholder = placeholder;
       }
     }
     if (!changed) return grouped;
-    restoringPlaceholders = true;
-    try {
-      model.contentDidChange({ inputType: 'insertText' });
-      if (field === mathfield) {
-        if (anchorPlaceholder) selectPlaceholderAt(model.offsetOf(anchorPlaceholder));
-        else mathfield.position = model.offsetOf(anchor);
-      }
-    } finally {
-      restoringPlaceholders = false;
-    }
-    return true;
+    return quietly(model, () => {
+      if (field !== mathfield) return;
+      if (anchorPlaceholder) selectPlaceholderAt(model.offsetOf(anchorPlaceholder));
+      else mathfield.position = model.offsetOf(anchor);
+    });
   }
 
   /**
-   * A selection is made of whole elements of one row, as in classic editors: when its ends lie at
-   * different depths (dragged from a letter into a script, say), both ends widen to the elements of
-   * the row that contains them both.
+   * A selection is made of whole elements of one row, as in classic editors: ends at different depths
+   * (a drag from a letter into a script) widen to the elements of the row holding both.
    */
   function selectWholeAtoms() {
     const model = fieldModel();
-    if (!model || model.selectionIsCollapsed || model.selectionIsPlaceholder) return;
-    const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
+    if (!model || !hasSelection(model)) return;
+    const [start, end] = selectionRange(model);
     const first = model.at(start + 1);
     const last = model.at(end);
-    if (!first || !last || (first.parent === last.parent && sameBranch(first.parentBranch, last.parentBranch))) return;
+    if (!first || !last || inBranch(first, last.parent, last.parentBranch)) return;
     const ancestors = atom => { const chain = []; for (let node = atom; node; node = node.parent) chain.push(node); return chain; };
     const lastChain = ancestors(last);
-    // The innermost row holding both: climb from the first end until a node is also above the last end.
-    let row = null;
-    let rowBranch = null;
-    for (let node = first; node?.parent; node = node.parent) {
-      if (lastChain.includes(node.parent)) {
-        const sibling = lastChain.find(other => other.parent === node.parent);
-        if (sibling && sameBranch(sibling.parentBranch, node.parentBranch)) { row = node.parent; rowBranch = node.parentBranch; break; }
-      }
+    // The innermost row holding both: climb from the first end to a node beside one above the last end.
+    let from = null;
+    let to = null;
+    for (let node = first; node?.parent && !from; node = node.parent) {
+      const sibling = lastChain.find(other => inBranch(other, node.parent, node.parentBranch));
+      if (sibling) [from, to] = [node, sibling];
     }
-    if (!row) return;
-    const inRow = atom => ancestors(atom).find(node => node.parent === row && sameBranch(node.parentBranch, rowBranch));
-    const from = inRow(first);
-    const to = inRow(last);
-    if (!from || !to) return;
+    if (!from) return;
     const range = [atomRange(model, from)[0], model.offsetOf(to)];
     if (range[0] !== start || range[1] !== end) {
-      const direction = model.position < model.anchor ? 'backward' : 'forward';
-      mathfield.selection = { ranges: [range], direction };
+      mathfield.selection = { ranges: [range], direction: model.position < model.anchor ? 'backward' : 'forward' };
     }
   }
 
   /**
-   * The caret's row when it is in an empty row of a one-column matrix (a column vector, or the
-   * stacked lines of \begin{array}{c}), as classic editors treat such rows like lines.
+   * The caret's row if it is an empty row of a one-column matrix (a column vector, the lines of
+   * \begin{array}{c}), which classic editors treat like a line.
    */
   function emptyColumnRow(model, atom) {
     const array = atom?.parent;
     if (array?.type !== 'array' || array.colCount !== 1 || !Array.isArray(atom.parentBranch)) return null;
-    if (!model.selectionIsCollapsed && !model.selectionIsPlaceholder) return null;
-    if (!isSlotEmpty(array, atom.parentBranch)) return null;
+    if (hasSelection(model) || !isSlotEmpty(array, atom.parentBranch)) return null;
     return { array, row: atom.parentBranch[0] };
   }
 
   /**
-   * Deletes row `row` of a one-column matrix; the caret goes to the end of the row above (direction
-   * -1, Backspace) or the start of the row below (+1, Delete). A matrix left with one cell gives way
-   * to its content, inside the matrix's own delimiters if it has any: \left(X\right).
+   * Deletes a row of a one-column matrix; the caret goes to the end of the row above (direction -1)
+   * or the start of the one below (+1). A matrix left with one cell gives way to its content, inside
+   * the matrix's delimiters if it has any: \left(X\right).
    */
   function deleteColumnRow(array, row, direction) {
     let model = fieldModel();
@@ -1721,9 +1368,8 @@
       const content = cell.length ? mathfield.getValue(model.offsetOf(cell[0]) - 1, model.offsetOf(cell.at(-1)), 'latex') : '';
       const delimited = array.leftDelim && array.leftDelim !== '.';
       const latex = delimited ? `\\left${array.leftDelim}${content || '\\placeholder{}'}\\right${array.rightDelim || '.'}` : content;
-      mathfield.selection = { ranges: [atomRange(model, array)] };
-      mathfield.insert(latex || '\\placeholder{}', { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
-      if (delimited) moveCaretTo(mathfield.position - 1); // Inside the brackets, after the content.
+      replaceRange(atomRange(model, array), latex || '\\placeholder{}');
+      if (delimited) moveCaretTo(mathfield.position - 1); // In the brackets, after the content.
     } else {
       const target = branchAtoms(array, [direction < 0 ? row - 1 : row, 0]);
       moveCaretTo(model.offsetOf(direction < 0 ? target.at(-1) : target[0]));
@@ -1732,13 +1378,11 @@
   }
 
   /**
-   * MathLive keeps a font command's slot (\mathbb{▢}, \mathcal{▢}…) as a placeholder carrying the font,
-   * and a character typed over it loses that font. The font of the slot about to be typed over is
-   * noted on keydown and given to the character once it is in.
+   * A character typed over a font command's slot (\mathbb{▢}…) would lose the font the slot carries:
+   * noteSlotStyle notes it on keydown, applySlotStyle gives it to the character once it is in.
+   * \boldsymbol{▢} and \mathbf{▢} carry the same style, so their command is noted on insertion.
    */
-  const FONT_KEYS = ['variant', 'variantStyle'];
   let slotStyle = null;
-  // \boldsymbol{▢} and \mathbf{▢} slots carry the same style, so their command is remembered on insertion.
   const boldSlots = new WeakMap();
   const BOLD_SLOT_FONTS = {
     boldsymbol: { variant: 'main', variantStyle: 'bold' },
@@ -1747,12 +1391,12 @@
 
   function noteSlotStyle(event) {
     slotStyle = null;
-    if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return;
     const model = fieldModel();
-    if (!model?.selectionIsPlaceholder || !lines.some(field => event.composedPath().includes(field))) return;
-    const style = caretAtom(model)?.style ?? {};
-    const font = BOLD_SLOT_FONTS[boldSlots.get(caretAtom(model))] ??
-      Object.fromEntries(FONT_KEYS.filter(key => style[key]).map(key => [key, style[key]]));
+    if (event.key.length !== 1 || !plain(event) || !model?.selectionIsPlaceholder || !lineOf(event)) return;
+    const slot = caretAtom(model);
+    const style = slot?.style ?? {};
+    const font = BOLD_SLOT_FONTS[boldSlots.get(slot)] ??
+      Object.fromEntries(['variant', 'variantStyle'].filter(key => style[key]).map(key => [key, style[key]]));
     if (Object.keys(font).length) slotStyle = { field: mathfield, font };
   }
 
@@ -1765,48 +1409,17 @@
     if (position > 0 && model.at(position)?.type !== 'first') field.applyStyle(font, { range: [position - 1, position] });
   }
 
-  /** A caret just before or after an empty slot's placeholder selects it (the slot is one unit). */
-  function selectAdjacentPlaceholder() {
-    const model = fieldModel();
-    if (!model?.selectionIsCollapsed) return;
-    const here = model.at(model.position);
-    if (here?.type === 'placeholder') selectPlaceholderAt(model.position);
-    else if (here?.rightSibling?.type === 'placeholder') selectPlaceholderAt(model.offsetOf(here.rightSibling));
-  }
-
-  function selectPlaceholderAt(offset) {
-    mathfield.selection = { ranges: [[offset - 1, offset]] };
-  }
-
-  /** Moves to `offset`, selecting an adjacent placeholder so typing replaces it. */
-  function moveCaretTo(offset) {
-    const model = fieldModel();
-    const next = model.at(offset + 1);
-    if (model.at(offset)?.type === 'placeholder') selectPlaceholderAt(offset);
-    else if (next?.type === 'placeholder' && next.parent === model.at(offset)?.parent) selectPlaceholderAt(offset + 1);
-    else mathfield.position = offset;
-  }
-
-  /** The slots of a structure in navigation order: an operator's lower limit comes before its upper one. */
+  /** A structure's slots in the order the arrows visit them: a lower limit before the upper one. */
   function slotOrder(atom) {
     const branches = atom?.branches ?? [];
-    // Scripts: → enters the subscript, ← the superscript (the first and last slot here).
+    // → enters scripts' subscript, ← their superscript.
     if (isScripts(atom)) return ['subscript', 'superscript'].filter(branch => branches.includes(branch));
     if (!LARGE_OPERATORS.has(atom.type)) return branches;
     const rank = branch => ({ subscript: 0, superscript: 1 })[branch] ?? 2;
     return [...branches].sort((a, b) => rank(a) - rank(b));
   }
 
-  const isStructure = atom => !!atom && atom.type !== 'first' && (atom.branches?.length ?? 0) > 0;
-  /** Scripts that MathLive keeps as their own atom after the base (x then ^{2}). */
-  const isScripts = atom => atom?.type === 'subsup';
-  /**
-   * Structures that ← and → leave from either slot, as in AxMath: scripts and fractions, whose slots
-   * are above one another (↑ and ↓ go between them; Tab still walks them).
-   */
-  const leftSideways = atom => isScripts(atom) || atom?.type === 'genfrac';
-
-  /** Deletes the structure `atom` (scripts only: the base stays), leaving the caret where it was. */
+  /** Deletes a structure (of scripts, only them: the base stays), the caret where it was. */
   function deleteStructure(model, atom) {
     const base = isScripts(atom) ? atom.leftSibling : null;
     mathfield.selection = { ranges: [atomRange(model, atom)] };
@@ -1816,35 +1429,13 @@
     const group = base?.type === 'group' && after.at(after.position);
     if (group === base && !isScripts(group.rightSibling) && branchAtoms(group, 'body').some(child => child.type !== 'first')) {
       const range = atomRange(after, group);
-      const inner = mathfield.getValue(range[0], range[1], 'latex').replace(/^\{([^]*)\}$/, '$1');
-      mathfield.selection = { ranges: [range] };
-      mathfield.insert(inner, { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
+      replaceRange(range, mathfield.getValue(range[0], range[1], 'latex').replace(/^\{([^]*)\}$/, '$1'));
     }
     syncFromField();
-  }
-  const hasOwnSlots = atom => (atom.branches ?? []).some(branch => !SCRIPT_BRANCHES.includes(branch));
-
-  /** An operator's empty operand (the □ after ∑ or ∫) belongs to it. */
-  /**
-   * The operand of ∑ or ∫ belongs to it: as in classic editors it is a braced group, \sum_{}^{}{}
-   * (or, in older documents, an empty slot right after the operator).
-   */
-  function operandOf(atom) {
-    const next = atom?.rightSibling;
-    if (next?.type === 'placeholder') return LARGE_OPERATORS.has(atom?.type) ? next : null;
-    return next?.type === 'group' && atom?.type === 'extensible-symbol' ? next : null; // ∑, ∫ (not \lim, \sin).
-  }
-
-  /** The operator whose braced operand `group` is, if it is one. */
-  const operatorOf = group => (group?.type === 'group' && operandOf(group.leftSibling) === group ? group.leftSibling : null);
-
-  function atomRange(model, atom) {
-    return [model.offsetOf(atom) - (atom.children?.length ?? 0) - 1, model.offsetOf(operandOf(atom) ?? atom)];
   }
 
   let pendingDelete = null; // The structure a first Backspace selected; a second one deletes it.
 
-  /** Selects a structure so that the next Backspace deletes it (scripts: both, the base stays). */
   function selectForDeletion(model, atom) {
     const range = atomRange(model, atom);
     mathfield.selection = { ranges: [range] };
@@ -1855,12 +1446,12 @@
   /**
    * Backspace as in classic equation editors: in an empty slot, or at the start of a filled one, it
    * selects the slot's structure (a second Backspace deletes it); right after a structure it deletes
-   * the whole structure at once, and after scripts only the scripts, keeping their base.
+   * the whole structure, and after scripts only the scripts.
    */
   function backspace() {
     const model = fieldModel();
     if (!model) return false;
-    const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
+    const [start, end] = selectionRange(model);
     if (pendingDelete?.field === mathfield && pendingDelete.start === start && pendingDelete.end === end) {
       const { atom } = pendingDelete;
       pendingDelete = null;
@@ -1868,47 +1459,33 @@
       return true;
     }
     pendingDelete = null;
-    if (!model.selectionIsPlaceholder && !model.selectionIsCollapsed) return false;
+    if (hasSelection(model)) return false;
     const atom = caretAtom(model);
+    const slotOwner = atom?.parent && !atom.parent.isRoot ? atom.parent : null;
 
-    // In an operator's empty operand (the □ after ∑): the operator and operand go together.
+    // In the empty operand of ∑: the operator goes with it.
     if (model.selectionIsPlaceholder && atom?.parent?.isRoot && LARGE_OPERATORS.has(atom.leftSibling?.type)) {
       return selectForDeletion(model, atom.leftSibling);
     }
-
-    // In a bracket with \middle: an empty slot selects the whole bracket; at the start of a filled
-    // slot the separator is kept and the caret moves to the end of the slot before it.
+    // Between \middle bars: an empty slot selects the bracket; at a filled slot's start the caret goes to the end of the one before.
     if (atom && hasMiddle(atom.parent)) {
       if (segmentAt(atom).atoms.every(child => child.type === 'placeholder')) return selectForDeletion(model, atom.parent);
-      if (model.selectionIsCollapsed && isMiddle(atom)) {
-        moveCaretTo(model.offsetOf(atom.leftSibling));
-        return true;
-      }
+      if (model.selectionIsCollapsed && isMiddle(atom)) { moveCaretTo(model.offsetOf(atom.leftSibling)); return true; }
     }
-
-    // In an empty row of a one-column matrix (below the first): the row goes, like an empty line.
+    // An empty row of a one-column matrix (not the first) goes, like an empty line.
     if (emptyColumnRow(model, atom)?.row > 0) {
       deleteColumnRow(atom.parent, atom.parentBranch[0], -1);
       return true;
     }
-
-    // At the start of a filled slot: select the structure (a second Backspace deletes it).
-    if (model.selectionIsCollapsed && atom?.type === 'first' && atom.parent && !atom.parent.isRoot &&
-        !isSlotEmpty(atom.parent, atom.parentBranch)) {
-      return selectForDeletion(model, operatorOf(atom.parent) ?? atom.parent);
+    // In an empty slot, or at the start of a filled one: the structure is selected.
+    if (slotOwner && (isSlotEmpty(slotOwner, atom.parentBranch) ? ['first', 'placeholder'].includes(atom.type)
+      : model.selectionIsCollapsed && atom.type === 'first')) {
+      return selectForDeletion(model, operatorOf(slotOwner) ?? slotOwner);
     }
 
-    // In an empty slot.
-    if (atom && ['first', 'placeholder'].includes(atom.type) && atom.parent && !atom.parent.isRoot &&
-        isSlotEmpty(atom.parent, atom.parentBranch)) {
-      return selectForDeletion(model, operatorOf(atom.parent) ?? atom.parent);
-    }
-
-    // Right after a structure (or after an operator's empty operand).
     if (!model.selectionIsCollapsed) return false;
     let before = model.at(model.position);
-    // A typed space (\,\,) goes as one.
-    if (before?.command === '\\,' && before.leftSibling?.command === '\\,') {
+    if (before?.command === '\\,' && before.leftSibling?.command === '\\,') { // A typed space (\,\,) goes as one.
       mathfield.selection = { ranges: [[model.position - 2, model.position]] };
       mathfield.executeCommand('deleteBackward');
       syncFromField();
@@ -1917,62 +1494,52 @@
     if (before?.type === 'placeholder' && LARGE_OPERATORS.has(before.leftSibling?.type)) before = before.leftSibling;
     before = operatorOf(before) ?? before;
     if (!isStructure(before)) return false;
-    if (ACCENTS.has(before.command?.slice(1))) {
-      // An accent goes and what it was on stays (\hat{V} → V), as in classic editors.
+    if (ACCENTS.has(before.command?.slice(1))) { // The accent goes, what it was on stays: \hat{V} → V.
       const body = branchAtoms(before, 'body');
       const inner = body.length > 1 ? mathfield.getValue(model.offsetOf(body[0]), model.offsetOf(body.at(-1)), 'latex') : '';
-      mathfield.selection = { ranges: [atomRange(model, before)] };
-      mathfield.insert(inner, { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
+      replaceRange(atomRange(model, before), inner);
       syncFromField();
       return true;
     }
     if (!isScripts(before) && !hasOwnSlots(before) && !LARGE_OPERATORS.has(before.type)) {
-      // A symbol carrying its scripts itself: step into the last script.
-      const last = slotOrder(before).at(-1);
-      moveCaretTo(model.offsetOf(branchAtoms(before, last).at(-1)));
+      // A symbol carrying its scripts itself: into the last script.
+      moveCaretTo(model.offsetOf(branchAtoms(before, slotOrder(before).at(-1)).at(-1)));
       return true;
     }
-    // A structure is deleted as one unit, contents and all; scripts go and their base stays.
     deleteStructure(model, before);
     return true;
   }
 
-  /** ⇧← / ⇧→ select whole elements in the current row, keeping the anchor when reversing. */
+  /** ⇧← / ⇧→: the selection grows or shrinks by whole elements of its row. */
   function extendHorizontally(direction) {
     const model = fieldModel();
     if (!model || model.selectionIsPlaceholder) return false;
     const here = model.at(model.position);
     const anchor = model.at(model.anchor);
-    // At a slot boundary, MathLive handles leaving the slot; selectWholeAtoms widens that
-    // selection to the containing structure while retaining its direction.
-    if (!here || !anchor || here.parent !== anchor.parent || !sameBranch(here.parentBranch, anchor.parentBranch)) return false;
+    // Out of a slot MathLive moves, and selectWholeAtoms widens its selection to the structure.
+    if (!here || !anchor || !inBranch(here, anchor.parent, anchor.parentBranch)) return false;
     const atom = direction > 0 ? here.rightSibling : here;
     if (!atom || atom.type === 'first') return false;
     const focus = direction > 0 ? model.offsetOf(operandOf(atom) ?? atom) : atomRange(model, atom)[0];
-    mathfield.selection = {
-      ranges: [[Math.min(model.anchor, focus), Math.max(model.anchor, focus)]],
-      direction: focus < model.anchor ? 'backward' : 'forward',
-    };
+    mathfield.selection = { ranges: [ordered([model.anchor, focus])], direction: focus < model.anchor ? 'backward' : 'forward' };
     return true;
   }
 
   /**
-   * ← / →: move by one step in slot order. A selected placeholder is a caret inside its empty slot;
-   * moving onto an empty slot selects its placeholder so typing replaces it; at the end of a line
-   * the caret continues on the next line.
+   * ← / →: one step in slot order. A selected placeholder is a caret in its empty slot; at a line's
+   * end the caret goes on to the next line.
    */
   function moveHorizontally(direction) {
     const model = fieldModel();
     if (!model) return false;
-    const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-    if (!model.selectionIsCollapsed && !model.selectionIsPlaceholder) {
+    const [start, end] = selectionRange(model);
+    if (hasSelection(model)) {
       mathfield.position = direction > 0 ? end : start;
       return true;
     }
     if (crossTextEdge(model, direction)) return true;
-    const position = model.selectionIsPlaceholder ? (direction > 0 ? end : start) : model.position;
-    const here = model.at(position);
-    // Into raw text left in the equation: it opens with the caret at that side.
+    const here = model.at(model.selectionIsPlaceholder ? (direction > 0 ? end : start) : model.position);
+    // Into raw text left in the equation: it opens, the caret at that side.
     if (model.selectionIsCollapsed && direction > 0 && isRaw(here?.rightSibling)) return openRaw(here.rightSibling, 0);
     if (model.selectionIsCollapsed && direction < 0 && isRaw(here)) return openRaw(here, 'end');
     const lineIndex = lines.indexOf(mathfield);
@@ -1980,55 +1547,50 @@
       const atoms = branchAtoms(owner, branch);
       moveCaretTo(model.offsetOf(atEnd ? atoms.at(-1) : atoms[0]));
     };
+    /** Into the operand of an operator without limits (\int{…}), which is one unit with it. */
+    const enterOperand = owner => {
+      const operand = operandOf(owner);
+      if (operand?.type === 'group') enterSlot(operand, 'body', false);
+      else if (operand) selectPlaceholderAt(model.offsetOf(operand));
+      return !!operand;
+    };
+    const neighborSlot = (owner, step) => {
+      const order = slotOrder(owner);
+      return leftSideways(owner) ? undefined : order[order.findIndex(branch => sameBranch(branch, here.parentBranch)) + step];
+    };
     if (direction > 0) {
       const next = here.rightSibling;
-      // A middle delimiter separates slots within the same bracket. Cross it into the
-      // next slot; moveCaretTo selects its placeholder when that slot is empty.
-      if (isMiddle(next)) { moveCaretTo(model.offsetOf(next)); return true; }
-      if (next) {
-        if (next.type === 'placeholder') selectPlaceholderAt(model.offsetOf(next));
-        else if (isStructure(next)) enterSlot(next, slotOrder(next)[0], false);
-        // An operator without limits (\int{…}) and its operand are one unit: → enters the operand.
-        else if (operandOf(next)?.type === 'group') enterSlot(operandOf(next), 'body', false);
-        else if (operandOf(next)) selectPlaceholderAt(model.offsetOf(operandOf(next)));
-        else mathfield.position = model.offsetOf(next);
-        return true;
-      }
+      if (isMiddle(next)) moveCaretTo(model.offsetOf(next)); // Into the next slot of the bracket.
+      else if (next?.type === 'placeholder') selectPlaceholderAt(model.offsetOf(next));
+      else if (isStructure(next)) enterSlot(next, slotOrder(next)[0], false);
+      else if (next && !enterOperand(next)) mathfield.position = model.offsetOf(next);
+      if (next) return true;
       const owner = here.parent;
       if (!owner || owner.isRoot) return moveToLine(lineIndex + 1, 0, 'start') || true;
-      const order = slotOrder(owner);
-      // Leaving either script or either part of a fraction → (or ←) leaves the structure (see leftSideways).
-      const following = leftSideways(owner) ? undefined : order[order.findIndex(branch => sameBranch(branch, here.parentBranch)) + 1];
+      const following = neighborSlot(owner, 1);
       if (following !== undefined) enterSlot(owner, following, false);
-      else if (operandOf(owner)?.type === 'group') enterSlot(operandOf(owner), 'body', false); // From the limits into the operand.
-      else if (operandOf(owner)) selectPlaceholderAt(model.offsetOf(operandOf(owner)));
-      else mathfield.position = model.offsetOf(owner);
+      else if (!enterOperand(owner)) mathfield.position = model.offsetOf(owner); // From the limits into the operand, or out.
       return true;
     }
-    // From a slot's start, cross its delimiter back to the preceding slot's end.
-    if (isMiddle(here)) { moveCaretTo(model.offsetOf(here.leftSibling)); return true; }
-    if (here.type !== 'first') {
-      if (here.type === 'placeholder') selectPlaceholderAt(model.offsetOf(here));
-      else if (isStructure(here)) enterSlot(here, slotOrder(here).at(-1), true);
-      else mathfield.position = model.offsetOf(here.leftSibling);
-      return true;
-    }
+    if (isMiddle(here)) moveCaretTo(model.offsetOf(here.leftSibling)); // Into the previous slot of the bracket.
+    else if (here.type === 'placeholder') selectPlaceholderAt(model.offsetOf(here));
+    else if (isStructure(here)) enterSlot(here, slotOrder(here).at(-1), true);
+    else if (here.type !== 'first') mathfield.position = model.offsetOf(here.leftSibling);
+    if (here.type !== 'first') return true;
     const owner = here.parent;
     if (!owner || owner.isRoot) return moveToLine(lineIndex - 1, 0, 'end') || true;
-    const order = slotOrder(owner);
-    const preceding = leftSideways(owner) ? undefined : order[order.findIndex(branch => sameBranch(branch, here.parentBranch)) - 1];
+    const preceding = neighborSlot(owner, -1);
     const operator = operatorOf(owner);
     if (preceding !== undefined) enterSlot(owner, preceding, true);
     else if (isStructure(operator)) enterSlot(operator, slotOrder(operator).at(-1), true); // Operand → upper limit.
-    else mathfield.position = model.offsetOf((operator ?? owner).leftSibling); // Out, before an operator without limits too.
+    else mathfield.position = model.offsetOf((operator ?? owner).leftSibling); // Out, before an operator too.
     return true;
   }
 
   /**
-   * Tab / Shift-Tab: the next or previous slot of the current structure, then out of it. Scripts go
-   * superscript, subscript, then out, as in AxMath (⌘J starts in the superscript); Shift-Tab in the
-   * superscript stays there, rather than leave between the base and its scripts. → and ← enter
-   * scripts as slotOrder says.
+   * Tab / ⇧Tab: the next or previous slot of the structure, then out of it. Scripts go superscript,
+   * subscript, out, as in AxMath; ⇧Tab in a superscript stays (rather than stop between base and
+   * scripts).
    */
   function moveToSlot(direction) {
     const model = fieldModel();
@@ -2037,73 +1599,57 @@
     let atom = caretAtom(model);
     if (moveToCell(model, atom, direction)) return true;
     let owner = atom?.parent;
-    // A plain {} group is a slot of the row it stands in, not a structure: \lim_{{□}\to{□}}.
+    // A plain {} group is a slot of its row, not a structure: \lim_{{□}\to{□}}.
     while (owner && !owner.isRoot && owner.type === 'group' && !operatorOf(owner) && owner.parent) {
       atom = owner;
       owner = owner.parent;
     }
-    if (!owner || owner.isRoot) {
-      // MathLive's placeholder command moves DOM focus to a button when no slot remains.
-      // Search this equation ourselves; Tab stays here when there is no next/previous slot.
-      const range = model.selection.ranges[0];
-      const edge = direction > 0 ? Math.max(...range) : Math.min(...range);
-      for (let offset = edge + direction; offset >= 0 && offset <= model.lastOffset; offset += direction) {
-        if (model.at(offset)?.type !== 'placeholder') continue;
-        selectPlaceholderAt(offset);
-        break;
+    const [start, end] = selectionRange(model);
+    /** Selects the first placeholder from `offset` on in the direction that `accept`s; false if none. */
+    const nextPlaceholder = (offset, accept = () => true) => {
+      for (; offset >= 0 && offset <= model.lastOffset; offset += direction) {
+        const candidate = model.at(offset);
+        if (candidate?.type === 'placeholder' && accept(candidate)) { selectPlaceholderAt(offset); return true; }
       }
+      return false;
+    };
+    if (!owner || owner.isRoot) {
+      // With no slot left Tab stays (MathLive would move the focus out of the equation).
+      nextPlaceholder(direction > 0 ? end + 1 : start - 1);
       return true;
     }
     if (hasMiddle(owner)) {
       const boundaries = branchAtoms(owner, 'body').filter(child => child.type === 'first' || isMiddle(child));
-      const current = boundaries.indexOf(segmentAt(atom).boundary);
-      const targetBoundary = boundaries[current + direction];
-      if (targetBoundary) {
-        const { atoms } = segmentAt(targetBoundary);
-        moveCaretTo(model.offsetOf(atoms.at(-1) ?? targetBoundary));
-      } else {
-        mathfield.position = direction > 0 ? model.offsetOf(owner) : model.offsetOf(owner.leftSibling);
-      }
+      const target = boundaries[boundaries.indexOf(segmentAt(atom).boundary) + direction];
+      if (target) moveCaretTo(model.offsetOf(segmentAt(target).atoms.at(-1) ?? target));
+      else mathfield.position = model.offsetOf(direction > 0 ? owner : owner.leftSibling);
       return true;
     }
-    // The next empty slot in the caret's own branch comes before the next branch: \lim_{□\to□}.
-    const range = model.selection.ranges[0];
+    // An empty slot in the caret's own branch comes before the next branch: \lim_{□\to□}.
     const inRow = candidate => {
       let child = candidate;
       while (child && child.parent !== owner) child = child.parent;
       return !!child && sameBranch(child.parentBranch, atom.parentBranch);
     };
-    for (let offset = direction > 0 ? Math.max(...range) + 1 : Math.min(...range);
-      offset >= 0 && offset <= model.lastOffset; offset += direction) {
-      const candidate = model.at(offset);
-      if (candidate?.type === 'placeholder' && inRow(candidate)) { selectPlaceholderAt(offset); return true; }
-    }
+    if (nextPlaceholder(direction > 0 ? end + 1 : start, inRow)) return true;
     const order = isScripts(owner) ? slotOrder(owner).reverse() : slotOrder(owner);
     const target = order[order.findIndex(branch => sameBranch(branch, atom.parentBranch)) + direction];
     const operand = operandOf(owner)?.type === 'group' ? operandOf(owner) : null;
     const operator = operatorOf(owner);
-    if (target !== undefined) {
-      moveCaretTo(model.offsetOf(branchAtoms(owner, target).at(-1)));
-    } else if (direction > 0 && operand) {
-      moveCaretTo(model.offsetOf(branchAtoms(operand, 'body').at(-1))); // Limits → operand.
-    } else if (direction < 0 && isStructure(operator)) {
-      moveCaretTo(model.offsetOf(branchAtoms(operator, slotOrder(operator).at(-1)).at(-1))); // Operand → upper limit.
-    } else if (direction < 0 && isScripts(owner)) {
-      return true;
-    } else if (direction > 0 && owner.rightSibling?.type === 'group') {
-      moveCaretTo(model.offsetOf(branchAtoms(owner.rightSibling, 'body').at(-1))); // Into the {} after it: \lim_{x\to0}{□}.
-    } else {
-      const outer = operator ?? owner;
-      mathfield.position = direction > 0 ? model.offsetOf(owner) : model.offsetOf(outer.leftSibling);
-    }
+    const toEnd = (owner, branch) => moveCaretTo(model.offsetOf(branchAtoms(owner, branch).at(-1)));
+    if (target !== undefined) toEnd(owner, target);
+    else if (direction > 0 && operand) toEnd(operand, 'body'); // Limits → operand.
+    else if (direction < 0 && isStructure(operator)) toEnd(operator, slotOrder(operator).at(-1)); // Operand → upper limit.
+    else if (direction < 0 && isScripts(owner)) return true;
+    else if (direction > 0 && owner.rightSibling?.type === 'group') toEnd(owner.rightSibling, 'body'); // \lim_{x\to0}{□}.
+    else mathfield.position = model.offsetOf(direction > 0 ? owner : (operator ?? owner).leftSibling);
     return true;
   }
 
   /**
-   * \text{…} is no structure in MathLive, only text-mode atoms in their slot, so the end of the text
-   * and the slot's end after it are one position, told apart by MathLive's mode. As with any other
-   * element, → (and Tab) at the end of text first leave the text: the caret stays, in math mode, so
-   * that H_{\text{abc}|} is reached before H_{\text{abc}}|; ← there goes back into the text.
+   * \text{…} is only text-mode atoms in their slot, so the text's end and the slot's end after it
+   * are one offset, told apart by MathLive's mode: → (and Tab) at the end of text first leave the
+   * text, so that H_{\text{abc}|} comes before H_{\text{abc}}|; ← there goes back in.
    */
   function crossTextEdge(model, direction) {
     if (!model.selectionIsCollapsed) return false;
@@ -2117,12 +1663,11 @@
   }
 
   /**
-   * Tab / Shift-Tab in a matrix or array cell: the next or previous cell, row by row; past the last
-   * (or before the first) cell the caret leaves the array. An empty cell's slot is selected, a
-   * filled cell gets the caret at its end. Returns false when the caret is not directly in a cell.
+   * Tab / ⇧Tab in a matrix cell: the next or previous cell, row by row, then out of the matrix; an
+   * empty cell's slot is selected, a filled cell gets the caret at its end. False if not in a cell.
    */
   function moveToCell(model, atom, direction) {
-    // Directly in a cell, or in the empty {} group that stands for an empty cell.
+    // In a cell, or in the empty {} group of an empty cell.
     const inCell = atom?.parent?.type === 'array' ? atom : atom?.parent?.type === 'group' && atom.parent.parent?.type === 'array' ? atom.parent : null;
     if (!inCell || !Array.isArray(inCell.parentBranch)) return false;
     const array = inCell.parent;
@@ -2133,7 +1678,7 @@
     const [row, col] = inCell.parentBranch;
     const target = cells[cells.findIndex(([r, c]) => r === row && c === col) + direction];
     if (!target) {
-      mathfield.position = direction > 0 ? model.offsetOf(array) : model.offsetOf(array.leftSibling);
+      mathfield.position = model.offsetOf(direction > 0 ? array : array.leftSibling);
       return true;
     }
     const atoms = branchAtoms(array, target);
@@ -2152,83 +1697,68 @@
     return { x: atom.type === 'first' ? box.left : box.right, y: box.top + box.height / 2 };
   }
 
-  /** Moves the caret to the nearest position above (direction -1) or below (+1), or to the next line. */
+  /** ↑ / ↓: the nearest position above (direction -1) or below (+1), or else the next line. */
   function moveVertically(direction) {
     const model = fieldModel();
-    if (!model || (!model.selectionIsCollapsed && !model.selectionIsPlaceholder)) return false;
-    // Right after scripts, ↑ / ↓ enter the upper / lower slot from its end. A subsup atom
-    // may have no element of its own, so this must precede the geometry-based navigation.
+    if (!model || hasSelection(model)) return false;
+    // Right after scripts, into the upper or lower one, at its end. (Scripts may have no element of their own.)
     const here = model.at(model.position);
     if (model.selectionIsCollapsed) {
-      const branch = direction < 0 ? 'superscript' : 'subscript';
-      const atoms = branchAtoms(here, branch);
-      if (atoms.length) {
-        moveCaretTo(model.offsetOf(atoms.at(-1)));
-        return true;
-      }
+      const atoms = branchAtoms(here, direction < 0 ? 'superscript' : 'subscript');
+      if (atoms.length) { moveCaretTo(model.offsetOf(atoms.at(-1))); return true; }
     }
     const origin = caretPoint(model, model.position);
     if (!origin) return false;
-    // Rows that enclose the caret (e.g. the line around a fraction, seen from its numerator) are
-    // considered only when no slot lies in that direction, so ↓ in a numerator reaches the denominator.
+    // Rows around the caret's (the line around a fraction, seen from its numerator) count only when
+    // nothing else is that way, so that ↓ in a numerator reaches the denominator.
     const enclosing = new Set();
     for (let atom = here.parent?.parent; atom; atom = atom.parent) enclosing.add(atom);
-    // Inside the structures of the caret's own row (the √ just left of it, say) a position counts
-    // as above or below only if it is clearly so, not just a little off-centre.
+    // In the structures of the caret's own row (a √ just before it) a position must be clearly above or below.
     const inOwnRow = atom => {
-      for (let node = atom.parent; node; node = node.parent) {
-        if (node.parent === here.parent && sameBranch(node.parentBranch, here.parentBranch)) return true;
-      }
+      for (let node = atom.parent; node; node = node.parent) if (inBranch(node, here.parent, here.parentBranch)) return true;
       return false;
     };
     const clearly = 0.35 * parseFloat(getComputedStyle(mathfield).fontSize);
     const candidates = [];
     for (let offset = 0; offset <= model.lastOffset; offset += 1) {
       const atom = model.at(offset);
-      // Positions in the caret's own row are never above or below it, even next to a tall ∫ or Σ.
-      if (atom.parent === here.parent && sameBranch(atom.parentBranch, here.parentBranch)) continue;
+      if (inBranch(atom, here.parent, here.parentBranch)) continue; // The caret's own row, even beside a tall ∫.
       const point = caretPoint(model, offset);
       if (!point) continue;
       const distance = (point.y - origin.y) * direction;
       if (distance < (inOwnRow(atom) ? clearly : 4)) continue;
-      // Prefer positions straight above or below: horizontal distance counts double.
-      const score = distance + 2 * Math.abs(point.x - origin.x);
-      candidates.push({ offset, score, outer: enclosing.has(atom.parent) });
+      // Straight above or below is preferred: horizontal distance counts double.
+      candidates.push({ offset, score: distance + 2 * Math.abs(point.x - origin.x), outer: enclosing.has(atom.parent) });
     }
     const inner = candidates.filter(candidate => !candidate.outer);
-    const pool = inner.length ? inner : candidates;
-    const best = pool.reduce((a, b) => (a && a.score <= b.score ? a : b), null);
-    if (best) {
-      moveCaretTo(best.offset);
-      return true;
-    }
+    const best = (inner.length ? inner : candidates).reduce((a, b) => (a && a.score <= b.score ? a : b), null);
+    if (best) { moveCaretTo(best.offset); return true; }
     return moveToLine(lines.indexOf(mathfield) + direction, origin.x);
   }
 
-  /** Focuses another line, placing the caret nearest to `x` (or at its start / end). */
+  /** Focuses another line, the caret nearest to `x` (or at the line's start or end). */
   function moveToLine(index, x, edge = null) {
     const target = lines[index];
     if (!target) return false;
     target.focus();
     mathfield = target;
-    if (edge === 'start') target.position = 0;
-    else if (edge === 'end') target.position = target.lastOffset;
-    else {
+    if (edge) {
+      target.position = edge === 'start' ? 0 : target.lastOffset;
+    } else {
       const box = target.getBoundingClientRect();
       moveCaretTo(target.getOffsetFromPoint(x, box.top + box.height / 2));
     }
     return true;
   }
 
-  /** Return: splits the line at the caret (or opens a new line below when inside a structure). */
+  /** Return: splits the line at the caret (inside a structure, opens a line below). */
   async function splitLine() {
     const model = fieldModel();
     if (!model) return false;
     const index = lines.indexOf(mathfield);
     const position = model.position;
-    const atTopLevel = model.selectionIsCollapsed && (position === 0 || model.at(position).parent === model.root);
     let tail = '';
-    if (atTopLevel) {
+    if (model.selectionIsCollapsed && (position === 0 || model.at(position).parent === model.root)) {
       tail = mathfield.getValue(position, mathfield.lastOffset, 'latex');
       await setLineValue(index, mathfield.getValue(0, position, 'latex'));
     }
@@ -2241,7 +1771,7 @@
     return true;
   }
 
-  /** Joins line `lower` onto the end of line `upper`, keeping the caret at the seam. */
+  /** Joins line `lower` onto the end of line `upper`, the caret at the seam. */
   async function mergeLines(upper, lower) {
     const top = lines[upper];
     const bottom = lines[lower];
@@ -2249,10 +1779,9 @@
     const seam = top.lastOffset;
     const head = top.getValue('latex');
     const tail = bottom.getValue('latex');
-    const glue = /\\[a-zA-Z]+$/.test(head) && /^[a-zA-Z]/.test(tail) ? ' ' : '';
     top.focus();
     mathfield = top;
-    const merged = await setLineValue(upper, head + glue + tail);
+    const merged = await setLineValue(upper, head + glue(head, tail) + tail);
     merged.focus();
     merged.position = seam;
     removeLine(bottom, merged);
@@ -2261,16 +1790,15 @@
   }
 
   /**
-   * ↩ inside a slot, as in classic editors: a script, a limit, a root or a bracket becomes an array
-   * whose rows are the slot's contents before and after the caret (in a one-column array the row
-   * splits the same way; in a wider one another row is added). The caret goes to the second row,
-   * or stays in the first when nothing came before it. A fraction's or an operand's slot takes no
-   * new row. Returns true (the key is used either way).
+   * ↩ in a slot, as in classic editors: a script, a limit, a root or a bracket becomes an array whose
+   * rows are the slot's contents before and after the caret (a one-column array splits its row the
+   * same way, a wider one gets a row). The caret goes to the second row, or stays in the first when
+   * nothing came before it. A fraction's or an operand's slot takes no row. Always true: the key is used.
    */
   function slotRows(model) {
     const atom = caretAtom(model);
-    let owner = atom.parent;
-    // A part with nothing in it (or only an empty slot) is one empty slot.
+    const owner = atom.parent;
+    // An empty part (or one only an empty slot) is one empty slot.
     const part = (from, to) => {
       const latex = withoutPlaceholders(from < to ? mathfield.getValue(from, to, 'latex') : '');
       return latex.replace(/\{\}|\s/g, '') ? latex : '\\placeholder{}';
@@ -2282,17 +1810,13 @@
       return true;
     }
     const branch = atom.parentBranch;
-    const eligible = SCRIPT_BRANCHES.includes(branch) || owner.type === 'surd' || owner.type === 'leftright';
-    if (!eligible || (owner.type === 'surd' && branch !== 'body')) return true;
+    if (owner.type === 'surd' ? branch !== 'body' : !SCRIPT_BRANCHES.includes(branch) && owner.type !== 'leftright') return true;
     const slot = owner.type === 'leftright' ? segmentAt(atom) : { boundary: branchAtoms(owner, branch)[0], atoms: branchAtoms(owner, branch).slice(1) };
     const start = model.offsetOf(slot.boundary);
     const end = slot.atoms.length ? model.offsetOf(slot.atoms.at(-1)) : start;
     const caret = model.selectionIsPlaceholder ? end : model.position;
     const firstEmpty = part(start, caret) === '\\placeholder{}';
-    const align = owner.type === 'surd' ? 'l' : 'c';
-    const rows = `\\begin{array}{${align}}${part(start, caret)}\\\\${part(caret, end)}\\end{array}`;
-    mathfield.selection = { ranges: [[start, end]] };
-    mathfield.insert(rows, { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
+    replaceRange([start, end], `\\begin{array}{${owner.type === 'surd' ? 'l' : 'c'}}${part(start, caret)}\\\\${part(caret, end)}\\end{array}`);
     const after = fieldModel();
     let array = after.at(after.position);
     while (array && array.type !== 'array') array = array.leftSibling?.type === 'array' ? array.leftSibling : array.parent;
@@ -2301,7 +1825,7 @@
     return true;
   }
 
-  /** Splits row `row` of a one-column array at the caret into two rows (see slotRows). */
+  /** Splits a row of a one-column array at the caret into two (see slotRows). */
   function splitColumnRow(model, array, row, part) {
     const cell = branchAtoms(array, [row, 0]);
     const start = model.offsetOf(cell[0]);
@@ -2309,33 +1833,29 @@
     const caret = model.selectionIsPlaceholder ? end : model.position;
     const before = part(start, caret);
     const rest = part(caret, end);
-    if (rest !== '\\placeholder{}') {
+    const empty = '\\placeholder{}';
+    if (rest !== empty) {
       mathfield.selection = { ranges: [[caret, end]] };
       mathfield.executeCommand('deleteBackward');
     }
     moveCaretTo(fieldModel().offsetOf(branchAtoms(array, [row, 0]).at(-1)));
     mathfield.executeCommand('addRowAfter');
-    let next = fieldModel();
-    moveCaretTo(next.offsetOf(branchAtoms(array, [row + 1, 0])[0]));
-    if (rest !== '\\placeholder{}') {
-      mathfield.insert(rest, { format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
-      next = fieldModel();
-    }
-    if (before === '\\placeholder{}') moveCaretTo(next.offsetOf(branchAtoms(array, [row, 0])[0]));
-    else moveCaretTo(next.offsetOf(branchAtoms(array, [row + 1, 0])[0]));
+    moveCaretTo(fieldModel().offsetOf(branchAtoms(array, [row + 1, 0])[0]));
+    if (rest !== empty) replaceRange(null, rest);
+    moveCaretTo(fieldModel().offsetOf(branchAtoms(array, [before === empty ? row : row + 1, 0])[0]));
   }
 
   const BRACKETS = {
     '(': ['(', ')'], ')': ['(', ')'], '[': ['[', ']'], ']': ['[', ']'], '{': ['\\{', '\\}'], '}': ['\\{', '\\}'],
   };
 
-  /** A typed bracket key (see the keydown handler). Returns true if it was used. */
+  /** A typed bracket: a \left…\right pair around the selection, or an empty one. True if it was used. */
   function typeBracket(key) {
     const model = fieldModel();
-    if (!model || allSelected) return false;
+    if (!model || span) return false;
     const [open, close] = BRACKETS[key];
     if (model.selectionIsCollapsed && [')', ']', '}'].includes(key)) {
-      // At the end of a bracket's contents, the closing bracket steps out of it.
+      // At the end of a bracket's contents the closing bracket steps out.
       const here = model.at(model.position);
       const bracket = here?.parent;
       if (bracket?.type === 'leftright' && !here.rightSibling && bracket.rightDelim === close) {
@@ -2343,25 +1863,20 @@
         return true;
       }
     }
-    if (!model.selectionIsCollapsed && !model.selectionIsPlaceholder) {
-      const [start, end] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-      const inner = mathfield.getValue(start, end, 'latex');
-      mathfield.insert(`\\left${open}${inner}\\right${close}`, {
-        format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
+    if (hasSelection(model)) {
+      const [start, end] = selectionRange(model);
+      replaceRange(null, `\\left${open}${mathfield.getValue(start, end, 'latex')}\\right${close}`);
     } else {
-      mathfield.insert(`\\left${open}#0\\right${close}`, {
-        format: 'latex', insertionMode: 'replaceSelection', selectionMode: 'placeholder', feedback: false });
+      replaceRange(null, `\\left${open}#0\\right${close}`, 'placeholder');
     }
     syncFromField();
     return true;
   }
 
   /**
-   * A bracket key typed over a selection across lines, or after ⌘A, as in AxMath: the selection
-   * goes inside one pair of brackets, its lines becoming the rows of the brackets' slot, and what
-   * is before and after it in its first and last lines stays around the brackets, on one line.
-   * A selection that starts at a line's end (or ends at a line's start) holds only the line break
-   * there, which makes no empty row.
+   * A bracket typed over a selection across lines, as in AxMath: the selected lines become the rows of
+   * the bracket's slot, and what is around the selection stays around the bracket, on one line. A
+   * selection starting at a line's end (or ending at a line's start) makes no empty row there.
    */
   function bracketSpan(key) {
     const [open, close] = BRACKETS[key];
@@ -2369,9 +1884,7 @@
     const rows = [];
     for (let index = from.line; index <= to.line; index += 1) {
       const field = lines[index];
-      const start = index === from.line ? from.offset : 0;
-      const end = index === to.line ? to.offset : field.lastOffset;
-      rows.push(lineLatex(field, start, end).trim());
+      rows.push(lineLatex(field, index === from.line ? from.offset : 0, index === to.line ? to.offset : field.lastOffset).trim());
     }
     if (rows.length > 1 && !rows[0]) rows.shift();
     if (rows.length > 1 && !rows.at(-1)) rows.pop();
@@ -2381,36 +1894,29 @@
     replaceSpan(`\\left${open}${slot}\\right${close}`);
   }
 
-  /** Handles the keys whose behavior follows classic equation editors. Returns true if handled. */
+  /** The keys that work as in classic equation editors. True if handled. */
   function handleEditingKey(event, key) {
     const model = fieldModel();
-    if (!model) return key === 'tab'; // Keep Tab in the equation even while its model is unavailable.
+    if (!model) return key === 'tab'; // Tab stays in the equation.
     const index = lines.indexOf(mathfield);
     const collapsed = model.selectionIsCollapsed;
+    const before = collapsed ? model.at(model.position) : null;
     const shift = event.shiftKey;
     switch (key) {
       case 'enter':
         if (shift) return false;
-        if (caretAtom(model)?.parent && !caretAtom(model).parent.isRoot) return slotRows(model); // Inside a slot.
+        if (caretAtom(model)?.parent && !caretAtom(model).parent.isRoot) return slotRows(model);
         splitLine();
         return true;
       case 'backspace':
         if (shift) return false;
-        if (collapsed && isRaw(model.at(model.position))) { // Right after raw text: its last character goes.
-          openRaw(model.at(model.position), 'end');
-          return handleCompositionKey(event);
-        }
+        if (isRaw(before)) { openRaw(before, 'end'); return handleCompositionKey(event); } // Its last character goes.
         if (collapsed && model.position === 0 && index > 0) { mergeLines(index - 1, index); return true; }
         return backspace();
-      case 'space':
-        // Right after a function name (sin, typed or chosen) a space only ends the name, as in classic editors.
-        if (shift || !collapsed) return false;
-        return FUNCTION_NAMES.has(model.at(model.position)?.command?.slice(1));
+      case 'space': // After a function name (sin) a space only ends the name, as in classic editors.
+        return !shift && FUNCTION_NAMES.has(before?.command?.slice(1));
       case 'forwarddelete': {
-        if (collapsed && isRaw(model.at(model.position)?.rightSibling)) { // Right before raw text: its first character goes.
-          openRaw(model.at(model.position).rightSibling, 0);
-          return handleCompositionKey(event);
-        }
+        if (isRaw(before?.rightSibling)) { openRaw(before.rightSibling, 0); return handleCompositionKey(event); }
         const empty = emptyColumnRow(model, caretAtom(model));
         if (empty && empty.row < empty.array.rowCount - 1) {
           deleteColumnRow(empty.array, empty.row, 1);
@@ -2428,7 +1934,7 @@
       case 'down':
         if (shift) return false;
         moveVertically(key === 'up' ? -1 : 1);
-        return true; // With nothing above or below, the caret stays where it is.
+        return true; // With nothing above or below, the caret stays.
       case 'left':
       case 'right':
         return shift ? extendHorizontally(key === 'right' ? 1 : -1) : moveHorizontally(key === 'right' ? 1 : -1);
@@ -2439,115 +1945,103 @@
 
   function moveInCode(command) {
     const { value, selectionStart } = codeArea;
+    const endOfLine = from => (index => (index < 0 ? value.length : index))(value.indexOf('\n', from));
     const lineStart = value.lastIndexOf('\n', selectionStart - 1) + 1;
-    const lineEnd = (index => index < 0 ? value.length : index)(value.indexOf('\n', selectionStart));
+    const lineEnd = endOfLine(selectionStart);
     const column = selectionStart - lineStart;
-    let caret = selectionStart;
-    if (command === 'left') caret = Math.max(0, selectionStart - 1);
-    if (command === 'right') caret = Math.min(value.length, selectionStart + 1);
-    if (command === 'lineStart') caret = lineStart;
-    if (command === 'lineEnd') caret = lineEnd;
-    if (command === 'up' && lineStart > 0) {
-      const previousStart = value.lastIndexOf('\n', lineStart - 2) + 1;
-      caret = Math.min(previousStart + column, lineStart - 1);
-    }
-    if (command === 'down' && lineEnd < value.length) {
-      const nextEnd = (index => index < 0 ? value.length : index)(value.indexOf('\n', lineEnd + 1));
-      caret = Math.min(lineEnd + 1 + column, nextEnd);
-    }
+    const caret = {
+      left: Math.max(0, selectionStart - 1),
+      right: Math.min(value.length, selectionStart + 1),
+      lineStart,
+      lineEnd,
+      up: lineStart > 0 ? Math.min(value.lastIndexOf('\n', lineStart - 2) + 1 + column, lineStart - 1) : selectionStart,
+      down: lineEnd < value.length ? Math.min(lineEnd + 1 + column, endOfLine(lineEnd + 1)) : selectionStart,
+    }[command] ?? selectionStart;
     codeArea.setSelectionRange(caret, caret);
     return true;
   }
 
+  /** The moving shortcuts (⌥A, ⌥D…). */
   function moveCaret(command) {
     if (codeFocused()) return moveInCode(command);
     if (!mathfield) return false;
     mathfield.focus();
     const model = fieldModel();
-    const index = lines.indexOf(mathfield);
     if (command === 'up' || command === 'down') {
-      if (!moveVertically(command === 'up' ? -1 : 1) && !model) {
-        mathfield.executeCommand(command === 'up' ? 'moveUp' : 'moveDown');
-      }
+      if (!moveVertically(command === 'up' ? -1 : 1) && !model) mathfield.executeCommand(command === 'up' ? 'moveUp' : 'moveDown');
       return true;
     }
     if ((command === 'left' || command === 'right') && model) return moveHorizontally(command === 'right' ? 1 : -1);
     mathfield.executeCommand({
-      left: 'moveToPreviousChar', right: 'moveToNextChar',
-      lineStart: 'moveToMathfieldStart', lineEnd: 'moveToMathfieldEnd',
+      left: 'moveToPreviousChar', right: 'moveToNextChar', lineStart: 'moveToMathfieldStart', lineEnd: 'moveToMathfieldEnd',
     }[command]);
     return true;
   }
 
-  // ---------------------------------------------------------------- synchronization
-
   // ---------------------------------------------------------------- undo
+  //
+  // One history for the document, not one per line, so that line edits are undone too. An entry is
+  // the document with the caret. A run of typed characters (or of deletions) is one step, as is
+  // everything one event changes.
 
-  // The document has one undo history, not one per line: splitting, joining and removing lines are
-  // undone with everything else. An entry is the whole document with the caret. A run of typed
-  // characters (or of deletions) is one step, as are all changes made by one command.
   const history = { past: [], future: [], current: null, lastKind: null, grouping: false, restoring: false };
   let inputKind = 'other'; // What the key being handled does: 'typing', 'deleting' or 'other'.
+
+  /** Makes the next change a step of its own (a shortcut, a click, a moved caret). */
+  function endTypingRun() {
+    inputKind = 'other';
+    history.lastKind = null;
+  }
 
   function snapshot() {
     const model = fieldModel();
     return { latex: state.latex, line: Math.max(0, lines.indexOf(mathfield)), offset: model ? model.position : 0 };
   }
 
-  function resetHistory() {
-    Object.assign(history, { past: [], future: [], current: snapshot(), lastKind: null });
-  }
+  const resetHistory = () => Object.assign(history, { past: [], future: [], current: snapshot(), lastKind: null });
 
   function recordChange() {
     const entry = snapshot();
     if (history.restoring || !history.current) { history.current = entry; return; }
-    const kind = inputKind;
-    const continues = history.grouping || (kind !== 'other' && kind === history.lastKind);
-    if (!continues) {
+    if (!history.grouping && (inputKind === 'other' || inputKind !== history.lastKind)) {
       history.past.push(history.current);
       if (history.past.length > 500) history.past.shift();
     }
     history.future = [];
     history.current = entry;
-    history.lastKind = kind;
-    // Further changes made while handling the same event belong to this step.
+    history.lastKind = inputKind;
     if (!history.grouping) {
       history.grouping = true;
       setTimeout(() => { history.grouping = false; });
     }
   }
 
-  /** Undo (-1) or redo (+1). In the LaTeX pane, the text field's own undo applies. */
+  /** Undo (-1) or redo (+1); in the code pane, the text area's own. */
   function stepHistory(direction) {
     if (codeFocused()) { document.execCommand(direction < 0 ? 'undo' : 'redo'); return true; }
     if (composing) closeComposition();
-    const from = direction < 0 ? history.past : history.future;
-    const to = direction < 0 ? history.future : history.past;
+    const [from, to] = direction < 0 ? [history.past, history.future] : [history.future, history.past];
     const entry = from.pop();
     if (!entry) return true;
     to.push(history.current);
     history.current = entry;
     history.lastKind = null;
     history.restoring = true;
-    setAllSelected(false);
-    (async () => {
-      try {
-        state.latex = entry.latex;
-        await setDocumentLatex(entry.latex);
-        codeArea.value = entry.latex;
-        const field = lines[Math.min(entry.line, lines.length - 1)];
-        field.focus();
-        mathfield = field;
-        field.position = Math.min(entry.offset, field.lastOffset);
-        notifyChange();
-        scheduleValidation();
-      } finally {
-        history.restoring = false;
-      }
-    })();
+    endSpan();
+    state.latex = entry.latex;
+    setDocumentLatex(entry.latex).then(() => {
+      codeArea.value = entry.latex;
+      const field = lines[Math.min(entry.line, lines.length - 1)];
+      field.focus();
+      mathfield = field;
+      field.position = Math.min(entry.offset, field.lastOffset);
+      notifyChange();
+      scheduleValidation();
+    }).finally(() => { history.restoring = false; });
     return true;
   }
 
+  /** Takes in an edit made in the lines. */
   function syncFromField() {
     if (!mathfield || loading || composing?.mode === 'math') return;
     if (!restoringPlaceholders) restorePlaceholders();
@@ -2560,6 +2054,7 @@
     scheduleValidation();
   }
 
+  /** Takes in the code pane's text. */
   function applyCodeNow() {
     clearTimeout(codeTimer);
     codeTimer = null;
@@ -2574,70 +2069,28 @@
     scheduleValidation();
   }
 
+  /** Shows under the code pane whether the document renders, and its size. */
   function scheduleValidation() {
     if (ui.mode !== 'code') return;
     clearTimeout(validationTimer);
     validationTimer = setTimeout(async () => {
-      const result = await queueRender({ ...state });
+      const result = await VTRender.render({ ...state });
       codeStatus.classList.toggle('error', !result.valid && !result.empty);
       codeStatus.textContent = result.valid ? `${result.width} × ${result.height} px`
         : result.empty ? 'Empty equation' : result.error;
     }, 200);
   }
 
-  // ---------------------------------------------------------------- presentation
-
   // ---------------------------------------------------------------- alignment at =
   //
-  // AxMath's Align At Equal Symbols, as measured there: each line stands at its first relation of the
-  // equals kind (=, <, ≤, ≈, ≡, ≺…; not ∈, ⊂, ∝, →, ⊥, negated ones but ≠) at the line's top
-  // level: beside a plain bracket, but not inside a fraction, script, \left…\right or other
-  // structure. The relations' left edges share one column; a line without one starts at it.
+  // AxMath's Align At Equal Symbols: each line stands at its first relation of the equals kind (see
+  // VTLatex.ALIGN_RELATIONS) at its top level; the relations' left edges share one column, and a line
+  // without one starts at it.
 
-  const ALIGN_RELATIONS = new Set(['=', '<', '>', '\\lt', '\\gt', '\\ne', '\\neq', '\\le', '\\leq', '\\ge', '\\geq',
-    '\\leqslant', '\\geqslant', '\\leqq', '\\geqq', '\\ll', '\\gg', '\\approx', '\\thickapprox', '\\approxeq', '\\equiv',
-    '\\sim', '\\thicksim', '\\backsim', '\\backsimeq', '\\simeq', '\\cong', '\\doteq', '\\doteqdot', '\\Doteq',
-    '\\risingdotseq', '\\fallingdotseq', '\\eqcirc', '\\circeq', '\\triangleq', '\\prec', '\\succ', '\\preceq', '\\succeq',
-    '\\preccurlyeq', '\\succcurlyeq', '\\curlyeqprec', '\\curlyeqsucc', '\\precsim', '\\succsim', '\\precapprox',
-    '\\succapprox', '\\lesssim', '\\gtrsim', '\\lessapprox', '\\gtrapprox', '\\lessgtr', '\\gtrless', '\\lesseqgtr',
-    '\\gtreqless', '\\lesseqqgtr', '\\gtreqqless', '\\lessdot', '\\gtrdot', '\\eqslantless', '\\eqslantgtr',
-    ...'≠≤≥⩽⩾≦≧≪≫≈≊≡∼∽⋍≃≅≐≑≓≒≖≗≜≺≻⪯⪰≼≽⋞⋟≾≿⪷⪸≲≳⪅⪆≶≷⋚⋛⪋⪌⋖⋗⪕⪖']);
-  // A delimiter or script follows these; it is not a relation of the line (\left< … \right>, x_=).
-  const TAKES_TOKEN = /^(?:\\(?:left|right|middle|[bB]igg?[lmr]?)|[_^])$/;
-
-  /** Where the line's alignment relation starts in its LaTeX, or -1 (see above). For exports. */
-  function alignmentIndex(line) {
-    let depth = 0;   // Braces.
-    let nested = 0;  // \left…\right and \begin…\end.
-    let skip = false;
-    let previous = null;
-    for (const match of line.matchAll(/\\[a-zA-Z]+|\\.|\s+|[\s\S]/gu)) {
-      const token = match[0];
-      if (/^\s/.test(token)) continue;
-      if (token === '{') {
-        if (depth === 0) skip = false; // The group is what the delimiter or script takes.
-        depth += 1;
-      } else if (token === '}') depth -= 1;
-      else if (depth === 0 && skip) skip = false;
-      else if (depth === 0) {
-        if (token === '\\left' || token === '\\begin') nested += 1;
-        else if (token === '\\right' || token === '\\end') nested -= 1;
-        if (TAKES_TOKEN.test(token)) skip = true;
-        // \not= is ≠; the other negated relations are not alignment points.
-        else if (nested === 0 && (ALIGN_RELATIONS.has(token) && previous?.[0] !== '\\not' || (token === '=' && previous?.[0] === '\\not'))) {
-          return previous?.[0] === '\\not' ? previous.index : match.index;
-        }
-      }
-      previous = match;
-    }
-    return -1;
-  }
-
-  /** The line's alignment relation in its field, or null. Text and font-styled symbols are not. */
+  /** The line's alignment relation, or null. Text and relations in a font or color are not. */
   function alignmentAtom(field) {
-    const model = fieldModel(field);
-    for (const atom of model?.root.body ?? []) {
-      // Typed symbols carry the variant 'normal'; \mathrm{=} adds a variant style, \mathbb{} its own variant.
+    for (const atom of fieldModel(field)?.root.body ?? []) {
+      // Typed symbols have the variant 'normal'; \mathrm{=} adds a variant style, \mathbb{} a variant.
       if (atom.mode === 'text' || atom.style?.variantStyle || atom.style?.color ||
           !['normal', 'ams', undefined].includes(atom.style?.variant)) continue;
       if (ALIGN_RELATIONS.has(atom.command)) return atom;
@@ -2647,11 +2100,8 @@
   }
 
   let alignFrame = 0;
-  function scheduleAlignment() {
-    alignFrame ||= requestAnimationFrame(alignLines);
-  }
+  const scheduleAlignment = () => { alignFrame ||= requestAnimationFrame(alignLines); };
 
-  /** Indents each line so that their alignment relations line up (or none, aligned left). */
   function alignLines() {
     alignFrame = 0;
     const points = lines.map(field => {
@@ -2662,10 +2112,8 @@
     });
     const column = Math.max(0, ...points);
     lines.forEach((field, index) => {
-      const indent = Math.round(column - points[index]);
-      if (Number(field.style.getPropertyValue('--vt-indent').replace('px', '') || 0) !== indent) {
-        field.style.setProperty('--vt-indent', `${indent}px`);
-      }
+      const indent = `${Math.round(column - points[index])}px`;
+      if ((field.style.getPropertyValue('--vt-indent') || '0px') !== indent) field.style.setProperty('--vt-indent', indent);
     });
   }
 
@@ -2677,23 +2125,25 @@
     return true;
   }
 
+  // ---------------------------------------------------------------- presentation
+
+  const fieldFontSize = (zoom = ui.zoom) => Math.round(state.fontSize * EDIT_SCALE * zoom);
+
   function styleField(field) {
-    field.style.fontSize = `${Math.round(state.fontSize * EDIT_SCALE * ui.zoom)}px`;
-    // The default ink follows the theme on screen; any other color is shown as chosen.
-    field.style.color = state.color.toUpperCase() === DEFAULT_INK ? '' : state.color;
+    field.style.fontSize = `${fieldFontSize()}px`;
+    field.style.color = state.color.toUpperCase() === DEFAULT_INK ? '' : state.color; // The default follows the theme.
     field.defaultMode = state.displayStyle ? 'math' : 'inline-math';
   }
 
   /**
-   * Magnifies the canvas (pinch, as in AxMath); the document, its exports and the rest of the window
-   * keep their size. The point of the canvas at `anchor` (client coordinates) stays where it is.
+   * Magnifies the canvas (pinch, as in AxMath), not the document's size; the point of the canvas at
+   * `anchor` (client coordinates) stays in place.
    */
   function setZoom(value, anchor = null) {
     const zoom = Math.min(ZOOM_RANGE[1], Math.max(ZOOM_RANGE[0], value));
-    const size = scale => Math.round(state.fontSize * EDIT_SCALE * scale); // As styleField sets it.
-    const ratio = size(zoom) / size(ui.zoom);
+    const ratio = fieldFontSize(zoom) / fieldFontSize();
     ui.zoom = zoom; // Small steps add up until the size changes.
-    try { localStorage.setItem('vt.zoom', String(zoom)); } catch (_) { /* Optional. */ }
+    store('vt.zoom', String(zoom));
     toast(`${Math.round(zoom * 100)}%`);
     if (ratio === 1 || !lines.length) return;
     // The anchor keeps its place relative to the line beside it, which scales with the font.
@@ -2747,162 +2197,15 @@
 
   // ---------------------------------------------------------------- palette
 
-  function previewLatex(item) {
-    return (item.preview || item.latex).replace(/#@|#[0-9?]/g, '\\placeholder{}');
-  }
+  const withSlots = latex => latex.replace(/#@|#[0-9?]/g, '\\placeholder{}');
+  const previewLatex = item => withSlots(item.preview || item.latex);
 
-  let measureHost = null;
-  /** An off-screen element that lays out what is put in it, to be measured. */
-  function offscreen() {
-    if (!measureHost) {
-      measureHost = document.createElement('div');
-      measureHost.style.cssText = 'position:absolute;left:-10000px;top:0;visibility:hidden;pointer-events:none';
-      document.body.append(measureHost);
-    }
-    return measureHost;
-  }
-
-  /** The view box of a MathJax `svg` as [x, y, width, height]; null without one. */
-  function viewBoxOf(svg) {
-    const bounds = svg.getAttribute('viewBox')?.trim().split(/\s+/).map(Number);
-    return bounds?.length === 4 && bounds.every(Number.isFinite) ? bounds : null;
-  }
-
-  /**
-   * The box of what `svg` draws, in the units of its view box; null if it draws nothing. Not
-   * svg.getBBox(): MathJax draws a stretched delimiter (the bars of vmatrix) as a glyph scaled far
-   * past its size inside an inner svg that clips it, and getBBox ignores the clipping. Each shape
-   * is cut to the inner svgs around it instead.
-   */
-  function inkOf(svg) {
-    const [parent, next] = [svg.parentNode, svg.nextSibling];
-    offscreen().append(svg);
-    let ink = null;
-    try {
-      const toRoot = svg.getScreenCTM().inverse();
-      // [left, top, right, bottom] in the root's units of a rectangle in `element`'s user space.
-      const inRoot = (element, [x, y, width, height]) => {
-        const matrix = toRoot.multiply(element.getScreenCTM());
-        const corners = [[x, y], [x + width, y], [x, y + height], [x + width, y + height]]
-          .map(([cx, cy]) => new DOMPoint(cx, cy).matrixTransform(matrix));
-        const xs = corners.map(point => point.x);
-        const ys = corners.map(point => point.y);
-        return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-      };
-      for (const shape of svg.querySelectorAll('path, rect, line, polyline, polygon, circle, ellipse, text, image, use')) {
-        const own = shape.getBBox();
-        if (!(own.width > 0 || own.height > 0)) continue;
-        let [left, top, right, bottom] = inRoot(shape, [own.x, own.y, own.width, own.height]);
-        for (let inner = shape.parentElement.closest('svg'); inner && inner !== svg; inner = inner.parentElement.closest('svg')) {
-          if (getComputedStyle(inner).overflow === 'visible') continue;
-          const view = viewBoxOf(inner) || [0, 0, inner.width.baseVal.value, inner.height.baseVal.value];
-          const [clipLeft, clipTop, clipRight, clipBottom] = inRoot(inner, view);
-          [left, top] = [Math.max(left, clipLeft), Math.max(top, clipTop)];
-          [right, bottom] = [Math.min(right, clipRight), Math.min(bottom, clipBottom)];
-        }
-        if (right < left || bottom < top) continue; // Clipped away.
-        ink = ink
-          ? [Math.min(ink[0], left), Math.min(ink[1], top), Math.max(ink[2], right), Math.max(ink[3], bottom)]
-          : [left, top, right, bottom];
-      }
-    } catch (_) { ink = null; /* Not rendered. */ }
-    if (parent) parent.insertBefore(svg, next); else svg.remove();
-    return ink && ink[2] > ink[0] && ink[3] > ink[1] ? [ink[0], ink[1], ink[2] - ink[0], ink[3] - ink[1]] : null;
-  }
-
-  /**
-   * MathJax's view box, widened to what it draws: it measures some accents and stretched arrows
-   * narrower than they are (the dots of \dddot over a slot, the head of \overrightarrow{x}), which
-   * the box would cut off. In the units of the view box; null without one.
-   */
-  function drawnBounds(svg) {
-    const bounds = viewBoxOf(svg);
-    if (!bounds) return null;
-    const drawn = inkOf(svg);
-    if (!drawn) return bounds;
-    const [x, y, width, height] = bounds;
-    const [inkX, inkY, inkWidth, inkHeight] = drawn;
-    const left = Math.min(x, inkX);
-    const top = Math.min(y, inkY);
-    return [left, top, Math.max(x + width, inkX + inkWidth) - left, Math.max(y + height, inkY + inkHeight) - top];
-  }
-
-  /** Gives `svg` the view box `bounds`, keeping its scale and its baseline. */
-  function setBounds(svg, bounds) {
-    const old = svg.getAttribute('viewBox').trim().split(/\s+/).map(Number);
-    const exPerUnit = parseFloat(svg.getAttribute('width')) / old[2];
-    if (!Number.isFinite(exPerUnit) || old.every((value, index) => value === bounds[index])) return;
-    svg.setAttribute('viewBox', bounds.join(' '));
-    svg.setAttribute('width', `${bounds[2] * exPerUnit}ex`);
-    svg.setAttribute('height', `${bounds[3] * exPerUnit}ex`);
-    svg.style.verticalAlign = `${-(bounds[1] + bounds[3]) * exPerUnit}ex`;
-  }
-
-  /** `latex` typeset by MathJax as an svg element; null if it cannot be. */
-  function typeset(latex) {
-    try {
-      resetTeXState();
-      const output = MathJax.tex2svg(latex, { display: false, em: 16, ex: 7 });
-      const svg = output.querySelector('svg');
-      if (svg && viewBoxOf(svg) && !output.querySelector('[data-mml-node="merror"]')) return svg;
-    } catch (_) { /* The caller falls back to text. */ }
-    return null;
-  }
-
-  function textGlyph(latex) {
-    const span = document.createElement('span');
-    span.textContent = latex;
-    return span;
-  }
-
-  // Glyphs keep a margin of about a pixel around what they draw: a browser clips an svg to its box
-  // snapped to whole pixels, which shaves off strokes that run along the box's edge (the foot of
-  // \mathbb{R}, the bottom of \ominus or \bigcirc). In view box units, thousandths of an em.
-  const GLYPH_MARGIN = 50;
-
-  function glyph(latex) {
-    const svg = typeset(latex);
-    if (!svg) return textGlyph(latex);
-    const [x, y, width, height] = drawnBounds(svg);
-    setBounds(svg, [x - GLYPH_MARGIN, y - GLYPH_MARGIN, width + 2 * GLYPH_MARGIN, height + 2 * GLYPH_MARGIN]);
-    return svg;
-  }
-
-  /**
-   * Palette tiles draw every glyph at one size, TILE_EM pixels to the em, however wide it is: its
-   * column widens to fit (see .group). The math axis, where fraction bars, = and the middle of ∑
-   * sit, lies on the tile's centre line, so that the glyphs of a row share their axis and baseline;
-   * one that reaches far above or below the axis (\overset, \underbrace) moves just enough to stay
-   * within the `room` (pixels) its tile has, and one taller than that is centred in it.
-   */
-  const TILE_EM = 19;
-  const MATH_AXIS = -250; // In view box units: y runs down from the baseline.
-  function tileGlyph(latex, room) {
-    const svg = typeset(latex);
-    if (!svg) return textGlyph(latex);
-    const unitsPerPixel = 1000 / TILE_EM;
-    const [x, y, width, height] = inkOf(svg) || viewBoxOf(svg);
-    const top = y - GLYPH_MARGIN;
-    const bottom = y + height + GLYPH_MARGIN;
-    const span = Math.min(2 * Math.max(MATH_AXIS - top, bottom - MATH_AXIS), Math.max(room * unitsPerPixel, bottom - top));
-    const spanTop = Math.min(Math.max(MATH_AXIS - span / 2, bottom - span), top);
-    const spanWidth = width + 2 * GLYPH_MARGIN;
-    svg.setAttribute('viewBox', [x - GLYPH_MARGIN, spanTop, spanWidth, span].join(' '));
-    svg.setAttribute('width', `${spanWidth / unitsPerPixel}px`);
-    svg.setAttribute('height', `${span / unitsPerPixel}px`);
-    svg.removeAttribute('style'); // MathJax's vertical-align: the tile centres the glyph instead.
-    return svg;
-  }
-
-  /** The height in pixels that a palette tile gives its glyph, as the stylesheet lays the tile out. */
+  /** The height a palette tile gives its glyph, as the stylesheet lays the tile out. */
   function tileRoom(large) {
-    const group = document.createElement('section');
-    group.className = large ? 'group large' : 'group';
+    const tile = h('button', { className: 'tile' });
+    const group = h('section', { className: large ? 'group large' : 'group' }, tile);
     group.style.setProperty('--columns', '1');
-    const tile = document.createElement('button');
-    tile.className = 'tile';
-    group.append(tile);
-    offscreen().append(group);
+    VTRender.offscreen().append(group);
     const style = getComputedStyle(tile);
     const room = tile.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
     group.remove();
@@ -2918,68 +2221,56 @@
   /** All categories side by side in one horizontally scrolling strip; the tabs jump between them. */
   function renderPalette() {
     const rooms = { small: tileRoom(false), large: tileRoom(true) };
-    const groups = VT_PALETTE.map(category => {
-      const group = document.createElement('section');
-      group.className = 'group';
-      group.dataset.category = category.id;
-      group.dataset.tint = category.tint;
-      group.setAttribute('aria-label', category.title);
+    strip.replaceChildren(...VT_PALETTE.map(category => {
       const large = category.size === 'large';
-      group.classList.toggle('large', large);
-      // Four rows (two for large tiles), filled row by row.
+      const group = h('section', { className: large ? 'group large' : 'group', dataset: { category: category.id, tint: category.tint } },
+        ...category.items.map(item => {
+          const tile = h('button', { className: 'tile', dataset: { id: item.id } },
+            tileGlyph((large ? '\\displaystyle ' : '') + previewLatex(item), large ? rooms.large : rooms.small),
+            h('span', { className: 'key' }));
+          keepFocus(tile);
+          tile.addEventListener('click', () => insertItem(item));
+          tile.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            startRecording({ insert: item.id }, tile, item.id.replace(/-/g, ' '));
+          });
+          return tile;
+        }));
+      group.setAttribute('aria-label', category.title);
+      // Four rows (two of large tiles), filled row by row.
       group.style.setProperty('--columns', Math.ceil(category.items.length / (large ? 2 : 4)));
       group.style.setProperty('--tint', `var(--tint-${category.tint})`);
-      for (const item of category.items) {
-        const tile = document.createElement('button');
-        tile.className = 'tile';
-        tile.dataset.id = item.id;
-        tile.append(tileGlyph((large ? '\\displaystyle ' : '') + previewLatex(item), large ? rooms.large : rooms.small));
-        const key = document.createElement('span');
-        key.className = 'key';
-        tile.append(key);
-        tile.addEventListener('mousedown', event => event.preventDefault()); // Keep the editor's caret.
-        tile.addEventListener('click', () => insertItem(item));
-        tile.addEventListener('contextmenu', event => {
-          event.preventDefault();
-          startRecording({ insert: item.id }, tile, item.id.replace(/-/g, ' '));
-        });
-        group.append(tile);
-      }
       return group;
-    });
-    strip.replaceChildren(...groups);
-
+    }));
     tabs.replaceChildren(...VT_PALETTE.map(category => {
-      const button = document.createElement('button');
+      const button = h('button', { title: category.title, dataset: { category: category.id } }, glyph(category.icon));
       button.setAttribute('role', 'tab');
-      button.title = category.title;
-      button.dataset.category = category.id;
-      button.append(glyph(category.icon));
-      button.addEventListener('mousedown', event => event.preventDefault());
+      keepFocus(button);
       button.addEventListener('click', () => showCategory(category.id, { scroll: true }));
       return button;
     }));
     refreshKeyHints();
   }
 
+  const selectTab = id => { for (const button of tabs.children) button.setAttribute('aria-selected', String(button.dataset.category === id)); };
+
   function showCategory(id, { scroll = false } = {}) {
-    for (const button of tabs.children) button.setAttribute('aria-selected', String(button.dataset.category === id));
+    selectTab(id);
     if (scroll) {
       const group = strip.querySelector(`[data-category="${id}"]`);
       strip.scrollTo({ left: group.offsetLeft - strip.offsetLeft - 8, behavior: 'smooth' });
     }
-    try { localStorage.setItem('vt.category', id); } catch (_) { /* Optional. */ }
+    store('vt.category', id);
   }
 
   function syncTabToScroll() {
     const left = strip.scrollLeft + 24;
     let current = VT_PALETTE[0].id;
-    for (const group of strip.children) {
-      if (group.offsetLeft - strip.offsetLeft <= left) current = group.dataset.category;
-    }
-    for (const button of tabs.children) button.setAttribute('aria-selected', String(button.dataset.category === current));
+    for (const group of strip.children) if (group.offsetLeft - strip.offsetLeft <= left) current = group.dataset.category;
+    selectTab(current);
   }
 
+  /** Shows the shortcuts on the tiles and in the tooltips. */
   function refreshKeyHints() {
     for (const tile of strip.querySelectorAll('.tile')) {
       const item = paletteById.get(tile.dataset.id);
@@ -2987,7 +2278,6 @@
       tile.querySelector('.key').textContent = combos.length ? displayCombo(combos[0]) : '';
       tile.title = itemTitle(item);
     }
-    // Toolbar buttons name their command's current shortcuts (the menu commands' are fixed).
     for (const button of document.querySelectorAll('#toolbar [data-command]')) {
       button.dataset.label ??= button.title;
       const combos = combosFor({ command: button.dataset.command });
@@ -2997,7 +2287,7 @@
 
   // ---------------------------------------------------------------- shortcut recording
 
-  /** Records a shortcut for `binding`. `replacing` is an existing combo the new one replaces. */
+  /** Records a shortcut for `binding`, replacing the combo `replacing` if given. */
   function startRecording(binding, anchor, title, { replacing = null, onDone = null } = {}) {
     recording = { binding, replacing, onDone };
     post('recording', { active: true });
@@ -3024,9 +2314,9 @@
     event.stopPropagation();
     const key = keyName(event);
     if (!key) return; // A modifier on its own.
-    const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
-    if (key === 'escape' && plain) return stopRecording();
-    if (key === 'backspace' && plain) {
+    const bare = plain(event) && !event.shiftKey;
+    if (key === 'escape' && bare) return stopRecording();
+    if (key === 'backspace' && bare) {
       for (const combo of combosFor(recording.binding)) unassign(combo);
       saveOverrides();
       toast('Shortcut removed');
@@ -3035,64 +2325,45 @@
     const combo = comboFromEvent(event);
     const message = text => { $('recorder').querySelector('.recorder-keys').textContent = text; };
     if (RESERVED.has(combo)) return message(`${displayCombo(combo)} is a menu command`);
-    if (!event.ctrlKey && !event.altKey && !event.metaKey && !(event.shiftKey && (key === 'enter' || key === 'tab'))) {
-      return message('Include ⌘, ⌃ or ⌥');
-    }
+    if (plain(event) && !(event.shiftKey && (key === 'enter' || key === 'tab'))) return message('Include ⌘, ⌃ or ⌥');
     const previous = keymap[combo];
     if (recording.replacing && recording.replacing !== combo) unassign(recording.replacing);
     assign(combo, recording.binding);
-    toast(previous && !sameTarget(previous, recording.binding)
-      ? `${displayCombo(combo)} reassigned` : `${displayCombo(combo)} assigned`);
+    toast(`${displayCombo(combo)} ${previous && !sameTarget(previous, recording.binding) ? 'reassigned' : 'assigned'}`);
     stopRecording();
   }
 
   // ---------------------------------------------------------------- shortcuts sheet
 
   function bindingLabel(binding) {
-    if (binding.command) return COMMAND_TITLES[binding.command] || binding.command;
+    if (binding.command) return COMMANDS[binding.command]?.title || binding.command;
     if (binding.insert) return paletteById.get(binding.insert)?.id.replace(/-/g, ' ') || binding.insert;
     return binding.latex;
   }
 
   function bindingGlyph(binding) {
     if (binding.insert) return glyph(previewLatex(paletteById.get(binding.insert)));
-    if (binding.latex) return glyph(binding.latex.replace(/#@|#[0-9?]/g, '\\placeholder{}'));
-    const span = document.createElement('span');
-    span.textContent = '⌨︎';
-    return span;
+    if (binding.latex) return glyph(withSlots(binding.latex));
+    return h('span', { textContent: '⌨︎' });
   }
 
   function renderShortcutList() {
     const filter = $('shortcut-filter').value.trim().toLowerCase();
-    const rows = Object.entries(keymap)
+    $('shortcut-list').replaceChildren(...Object.entries(keymap)
       .sort(([a, x], [b, y]) => Number(!!x.command) - Number(!!y.command) || a.localeCompare(b))
       .filter(([combo, binding]) => !filter || bindingLabel(binding).toLowerCase().includes(filter) ||
         displayCombo(combo).toLowerCase().includes(filter) || combo.includes(filter))
       .map(([combo, binding]) => {
-        const row = document.createElement('div');
-        row.className = 'shortcut-row';
-        const icon = document.createElement('div');
-        icon.className = 'glyph';
-        icon.append(bindingGlyph(binding));
-        const name = document.createElement('div');
-        name.className = 'name';
-        name.textContent = bindingLabel(binding);
-        const keycap = document.createElement('button');
-        keycap.className = 'keycap';
-        keycap.textContent = displayCombo(combo);
+        const keycap = h('button', { className: 'keycap', textContent: displayCombo(combo) });
         keycap.addEventListener('click', () => {
           keycap.classList.add('recording');
           startRecording(binding, keycap, bindingLabel(binding), { replacing: combo, onDone: renderShortcutList });
         });
-        const remove = document.createElement('button');
-        remove.className = 'remove';
-        remove.textContent = '×';
-        remove.title = 'Remove shortcut';
+        const remove = h('button', { className: 'remove', textContent: '×', title: 'Remove shortcut' });
         remove.addEventListener('click', () => { unassign(combo); saveOverrides(); renderShortcutList(); });
-        row.append(icon, name, keycap, remove);
-        return row;
-      });
-    $('shortcut-list').replaceChildren(...rows);
+        return h('div', { className: 'shortcut-row' }, h('div', { className: 'glyph' }, bindingGlyph(binding)),
+          h('div', { className: 'name', textContent: bindingLabel(binding) }), keycap, remove);
+      }));
   }
 
   function showShortcuts() {
@@ -3104,22 +2375,22 @@
 
   // ---------------------------------------------------------------- command candidates
   //
-  // Typing \name shows candidates the way an input method does: Space takes the first, 1–8 take
-  // one by number, Enter keeps the command as typed, Esc cancels, and , . (or ← → PgUp PgDn) page.
-  // Like an input method it remembers: what was chosen for the letters typed comes first next time.
+  // Typing \name shows candidates as an input method does: Space takes the first, 1–8 one by number,
+  // Enter keeps the command as typed, Esc cancels, , and . (or PgUp PgDn) turn the page. What was
+  // chosen for the letters typed comes first next time.
 
   const PAGE_SIZE = 8;
   let commandIndex = null;
   let commandsByLabel = null;
-  let composing = null; // { mode: 'math' | 'code', text, page, list, start }
+  // { mode: 'code', text, page, list, start }, or in the equation { mode: 'math', raw, caret, quiet,
+  // text, page, list, start, end, field } (see updateInlinePreedit).
+  let composing = null;
   const glyphCache = new Map();
 
   // The candidates chosen for each query (the letters after \), the latest first; the queries used
-  // longest ago are forgotten first. Kept by the app (window.VT_CANDIDATE_MEMORY), or the browser.
+  // longest ago are forgotten first. Kept by the app (VT_CANDIDATE_MEMORY) or the browser (web.js).
   const MEMORY_LIMITS = { queries: 500, choices: 5 };
-  let candidateMemory = sanitizeMemory(window.VT_CANDIDATE_MEMORY ?? (() => {
-    try { return IN_APP ? {} : JSON.parse(localStorage.getItem('vt.candidates') || '{}'); } catch (_) { return {}; }
-  })());
+  let candidateMemory = sanitizeMemory(window.VT_CANDIDATE_MEMORY);
 
   function sanitizeMemory(raw) {
     const memory = Object.create(null); // Queries such as "constructor" are not Object's.
@@ -3147,12 +2418,14 @@
     return remembered.length ? [...remembered, ...list.filter(entry => !remembered.includes(entry))] : list;
   }
 
-  // Large operators are offered as AxMath offers them (its candidate data, Dat/AxTCMData.dat), each
-  // with its operand: \int{▢}, \int_{▢}{▢} and \int_{▢}^{▢}{▢}, listed as \int, \int_{} and \int_{}^{};
-  // multiple and contour integrals take a lower limit only. The bare symbol is not offered.
+  // Large operators are offered as AxMath offers them (Dat/AxTCMData.dat), with their operand:
+  // \int{▢}, \int_{▢}{▢}, \int_{▢}^{▢}{▢}, listed as \int, \int_{}, \int_{}^{}; multiple and contour
+  // integrals take a lower limit only. The bare symbol is not offered.
   const LOWER_LIMIT_ONLY = ['iint', 'iiint', 'oint'];
   const OPERATOR_COMMANDS = ['int', ...LOWER_LIMIT_ONLY, 'sum', 'prod', 'coprod', 'bigcup', 'bigcap', 'bigsqcup',
     'bigvee', 'bigwedge', 'bigodot', 'bigoplus', 'bigotimes', 'biguplus'];
+
+  const shapeOf = latex => latex.replace(/#[@0-9?]/g, '').replace(/\s+/g, '');
 
   function buildCommandIndex() {
     const entries = [];
@@ -3162,7 +2435,6 @@
       seen.add(entry.label);
       entries.push(entry);
     };
-    const shapeOf = latex => latex.replace(/#[@0-9?]/g, '').replace(/\s+/g, '');
     const operatorShapes = new Set();
     for (const name of OPERATOR_COMMANDS) {
       const forms = [[`\\${name}{#0}`, `\\${name}`, 'operand'], [`\\${name}_{#0}{#?}`, `\\${name}_{}`, 'lower']];
@@ -3178,11 +2450,8 @@
       for (const item of category.items) {
         const name = /^\\([a-zA-Z]+)/.exec(item.latex)?.[1];
         if (!name || !offered(name, item.latex)) continue;
-        const label = item.latex.replace(/#[@0-9?]/g, '').replace(/\s+/g, '');
-        // Typed commands insert templates with editable slots. Applying an accent to the
-        // preceding symbol belongs to the palette/shortcut action, not command completion.
-        const commandItem = item.accent ? { ...item, accent: false } : item;
-        add({ name, label, item: commandItem, preview: previewLatex(item) });
+        // A typed accent is a template with a slot; only the palette applies it to the symbol before.
+        add({ name, label: shapeOf(item.latex), item: item.accent ? { ...item, accent: false } : item, preview: previewLatex(item) });
       }
     }
     for (const name of VT_COMMANDS) {
@@ -3194,10 +2463,10 @@
     }
     const common = new Map(VT_COMMON_COMMANDS.map((name, index) => [name, index]));
     entries.forEach((entry, index) => { entry.rank = common.has(entry.name) ? common.get(entry.name) - 1000 : index; });
-    // How a candidate stands among those with its name: the command itself first (\mathbb{▢}, or a
-    // command that takes no argument such as \lim), then templates with script slots (\sum_{▢}^{▢}{▢}),
-    // then filled-in variants (\mathbb{R}); a bare command that needs an argument comes last.
-    const shape = entry => (entry.item?.latex ?? entry.latex).replace(/#[@0-9?]/g, '').replace(/\s+/g, '');
+    // Among the candidates of one name: the command itself first (\mathbb{▢}, or \lim, which takes no
+    // argument), then templates with script slots (\sum_{▢}^{▢}{▢}), then filled-in variants
+    // (\mathbb{R}); a bare command that needs an argument comes last.
+    const shape = entry => shapeOf(entry.item?.latex ?? entry.latex);
     const takesArgument = new Set(entries.filter(entry => /^\\[a-zA-Z]+(\[\])?(\{\})+$/.test(shape(entry))).map(entry => entry.name));
     for (const entry of entries) {
       const form = shape(entry);
@@ -3215,15 +2484,13 @@
     return at === query.length;
   }
 
-  /**
-   * Candidates for `query` (the letters after \): those chosen for it before, then exact, prefix,
-   * contains, subsequence, then first letter.
-   */
+  /** Candidates for `query` (the letters after \): those chosen for it before first. */
   function candidatesFor(query) {
     commandIndex ??= buildCommandIndex();
     return withRemembered(query, rankedCandidates(query));
   }
 
+  /** Exact matches, then prefix, contains, subsequence and first letter; the common commands first. */
   function rankedCandidates(query) {
     if (!query) return commandIndex.filter(entry => entry.rank < 0).sort((a, b) => a.rank - b.rank);
     const lower = query.toLowerCase();
@@ -3262,16 +2529,13 @@
   /** Viewport coordinates of a textarea's caret, measured with a mirror element. */
   function textareaCaretPoint(textarea, index) {
     const style = getComputedStyle(textarea);
-    const mirror = document.createElement('div');
+    const marker = h('span', { textContent: '\u200b' });
+    const mirror = h('div', { textContent: textarea.value.slice(0, index) }, marker);
     for (const property of ['font', 'letterSpacing', 'lineHeight', 'padding', 'border', 'boxSizing', 'tabSize', 'textIndent']) {
       mirror.style[property] = style[property];
     }
     Object.assign(mirror.style, { position: 'fixed', visibility: 'hidden', whiteSpace: 'pre-wrap', overflowWrap: 'break-word',
       width: `${textarea.clientWidth}px`, left: '0', top: '0' });
-    mirror.textContent = textarea.value.slice(0, index);
-    const marker = document.createElement('span');
-    marker.textContent = '​';
-    mirror.append(marker);
     document.body.append(mirror);
     const box = textarea.getBoundingClientRect();
     const point = { x: box.left + marker.offsetLeft - textarea.scrollLeft, top: box.top + marker.offsetTop - textarea.scrollTop,
@@ -3289,30 +2553,18 @@
     composing.page = Math.min(Math.max(composing.page, 0), pages - 1);
     const shown = composing.list.slice(composing.page * PAGE_SIZE, (composing.page + 1) * PAGE_SIZE);
     list.replaceChildren(...shown.map((entry, index) => {
-      const button = document.createElement('button');
-      button.className = `cand${index === 0 ? ' current' : ''}`;
-      const label = document.createElement('span');
-      label.className = 'cand-label';
-      label.textContent = `${index + 1}.${entry.label}`;
-      const glyphBox = document.createElement('span');
-      glyphBox.className = 'cand-glyph';
-      glyphBox.append(candidateGlyph(entry));
-      button.append(label, glyphBox);
+      const button = h('button', { className: `cand${index === 0 ? ' current' : ''}` },
+        h('span', { className: 'cand-label', textContent: `${index + 1}.${entry.label}` }),
+        h('span', { className: 'cand-glyph' }, candidateGlyph(entry)));
       button.addEventListener('mousedown', event => { event.preventDefault(); chooseCandidate(entry, { remember: true }); });
       return button;
     }));
-    if (pages > 1) {
-      const more = document.createElement('span');
-      more.className = 'cand-more';
-      more.textContent = `${composing.page + 1}/${pages}`;
-      list.append(more);
-    }
+    if (pages > 1) list.append(h('span', { className: 'cand-more', textContent: `${composing.page + 1}/${pages}` }));
     panel.hidden = false;
     preedit.hidden = true;
     if (composing.mode === 'math') {
       updateInlinePreedit();
-      // Placed again once MathLive has drawn the raw text (on the next frame, before this callback):
-      // measured now, the bar would stand against the line as it was before the key.
+      // Placed again once MathLive has drawn the raw text, on the next frame.
       candidatesFrame ||= requestAnimationFrame(() => {
         candidatesFrame = 0;
         if (composing?.mode === 'math' && !panel.hidden) placeCandidates();
@@ -3345,7 +2597,7 @@
     list.style.top = `${below + list.offsetHeight > innerHeight - 8 ? Math.max(8, lineBottom - list.offsetHeight - 60) : below}px`;
   }
 
-  /** Renders candidate glyphs in idle time, a few at a time, so the bar appears without delay. */
+  /** Renders candidate glyphs a few at a time in idle moments, so that the bar shows at once. */
   function prewarmCandidateGlyphs() {
     commandIndex ??= buildCommandIndex();
     const pending = [...commandIndex].sort((a, b) => a.rank - b.rank);
@@ -3384,18 +2636,12 @@
   const RAW_RGB = 'rgb(61, 133, 245)'; // RAW_COLOR as computed styles give it.
   const RAW_MACRO = { args: 1, def: `\\textcolor{${RAW_COLOR}}{\\mathrm{#1}}`, captureSelection: true, expand: false };
 
-  /**
-   * In the equation, what is typed after \\ is raw LaTeX text, as in AxMath: blue text that takes the
-   * place of the slot or selection, whatever is typed goes in at its caret (letters, braces, +, more
-   * commands), ←/→ and clicks move through it, and it becomes math on Enter, or when a candidate
-   * for the command before the caret is chosen. It is never reported to the document while typed.
-   */
-  /**
-   * Raw text the caret has left stays in the equation, as in AxMath, as \vtraw{…}: one unit shown
-   * in blue, whose argument is the raw text written to be displayed literally (see rawDisplay).
-   * The caret entering it (←/→, Backspace or Delete beside it, a click) opens it for editing again;
-   * Enter only converts raw text with the caret in it. Copied LaTeX and exports show it as text.
-   */
+  // In the equation, what is typed after \ is raw LaTeX text, as in AxMath: blue text in place of the
+  // slot or selection, which takes whatever is typed at its caret, and becomes math on Enter or when
+  // a candidate is chosen; it is not reported to the document while typed. Raw text the caret has
+  // left stays as \vtraw{…}, one blue unit (its argument written to show literally, see rawDisplay)
+  // that the caret entering it (←/→, Backspace or Delete beside it, a click) opens again. Copies and
+  // exports show it as text.
   const isRaw = atom => atom?.type === 'macro' && atom.command === '\\vtraw';
 
   /** The raw text of a \vtraw block (rawDisplay undone). */
@@ -3415,27 +2661,30 @@
     return raw;
   }
 
-  /** Leaves the composition, keeping its raw text in the equation as a \\vtraw block. */
+  /** Whether raw text being typed is shown in the equation. */
+  const shownInLine = composition => composition?.mode === 'math' && composition.end !== undefined && !!composition.field?.isConnected;
+
+  /** Leaves the composition, its raw text staying in the equation as \vtraw{…}. */
   function parkComposition() {
-    const state = composing;
-    if (state?.mode !== 'math' || state.end === undefined || !state.field?.isConnected) { closeComposition(); return null; }
+    const composition = composing;
+    if (!shownInLine(composition)) { closeComposition(); return null; }
     composing = null;
     $('candidates').hidden = true;
-    const field = state.field;
+    const field = composition.field;
     // A caret already moved out of the raw text (a click beside the line) stays where it went.
     const model = fieldModel(field);
-    const moved = model?.selectionIsCollapsed && model.position !== state.start + state.caret ? model.position : null;
-    field.selection = { ranges: [[state.start, state.end]] };
-    field.insert(`\\vtraw{${rawDisplay(state.raw)}}`, { format: 'latex', mode: 'math', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false });
+    const moved = model?.selectionIsCollapsed && model.position !== composition.start + composition.caret ? model.position : null;
+    field.selection = { ranges: [[composition.start, composition.end]] };
+    field.insert(`\\vtraw{${rawDisplay(composition.raw)}}`, { ...INSERT, mode: 'math', selectionMode: 'after' });
     if (field.mode !== 'math') field.mode = 'math';
-    const parked = { field, start: state.start, oldEnd: state.end, end: field.position };
-    if (moved !== null && moved <= state.start) field.position = moved;
-    else if (moved !== null && moved >= state.end) field.position = moved + parked.end - state.end;
+    const parked = { field, start: composition.start, end: field.position };
+    if (moved !== null && moved <= composition.start) field.position = moved;
+    else if (moved !== null && moved >= composition.end) field.position = moved + parked.end - composition.end;
     if (field === mathfield) syncFromField();
     return parked;
   }
 
-  /** Opens a \\vtraw block for editing with the caret at `caret` (a character index, or 'end'). */
+  /** Opens \vtraw{…} for editing, the caret at `caret` (a character index, or 'end'). */
   function openRaw(atom, caret) {
     const model = fieldModel();
     const raw = rawOf(atom);
@@ -3447,9 +2696,8 @@
   }
 
   /**
-   * The \vtraw block under a click, and the character index the click falls at. MathLive keeps no
-   * element for a macro's atoms, so the blocks' glyphs are found by their colour, one glyph for
-   * each character but a space, in document order.
+   * The \vtraw{…} under a click, and the character index there. A macro's atoms have no elements, so
+   * its glyphs are found by their color: one for each character but a space, in document order.
    */
   function rawAtPoint(model, x, y) {
     const glyphs = [...mathfield.shadowRoot.querySelectorAll('.ML__content span')]
@@ -3482,8 +2730,8 @@
   }
 
   /**
-   * Shows the raw text, and the candidates for the command before the caret; after a font command
-   * was chosen they stay away (quiet) until another \\ is typed, so that its argument can be typed.
+   * Shows the raw text, and the candidates for the command before the caret; after a font command was
+   * chosen they stay away (quiet) while its argument is typed, until another \.
    */
   function refreshComposition() {
     if (composing.mode !== 'math') { renderCandidates(); return; }
@@ -3510,7 +2758,7 @@
       if (exact) { chooseCandidate(exact); return; }
       closeComposition();
       mathfield?.focus();
-      insertLatex(`\\mathrm{${name}}`); // \\d → \\mathrm{d}, as in AxMath.
+      insertLatex(`\\mathrm{${name}}`); // \d → \mathrm{d}, as in AxMath.
       return;
     }
     closeComposition();
@@ -3521,9 +2769,9 @@
       else insertLatex(rawEntry.latex);
       return;
     }
-    // Spaces count in text (\\text{a b}); in a math font they don't, and are left out as AxMath does.
+    // Spaces count in text (\text{a b}); in a math font they are left out, as AxMath does.
     const latex = command && !/^(text|mbox)/.test(command[1]) ? `\\${command[1]}{${command[2].replace(/\s+/g, '')}}` : raw;
-    // A script with nothing after it (\\lim_, x^) gets its slot, and the caret goes there.
+    // A script with nothing after it (\lim_, x^) gets a slot, with the caret.
     if (latex.trim()) insertLatex(latex.replace(/#/g, '\\#').replace(/(?<!\\)([_^])(?=\s*(?:$|[_^]))/g, '$1{#?}'));
   }
 
@@ -3539,26 +2787,26 @@
     }).join('');
   }
 
-  /** The raw text in the equation, in two parts so that MathLive's caret sits at the raw caret. */
+  /**
+   * Shows the raw text in the equation, from `start` to `end`, in two parts so that MathLive's caret
+   * stands at the raw caret.
+   */
   function updateInlinePreedit() {
     const shown = `${composing.raw}\u0000${composing.caret}`;
     if (composing.preedit === shown) return;
     const model = fieldModel();
     if (!model) return;
     if (composing.start === null) {
-      const [first] = [...model.selection.ranges[0]].sort((a, b) => a - b);
-      composing.start = model.selectionIsCollapsed ? model.position : first;
+      composing.start = model.selectionIsCollapsed ? model.position : selectionRange(model)[0];
       composing.field = mathfield;
     } else {
       mathfield.selection = { ranges: [[composing.start, composing.end]] };
     }
-    const options = { format: 'latex', mode: 'math', insertionMode: 'replaceSelection', selectionMode: 'after', feedback: false };
     const left = composing.raw.slice(0, composing.caret);
     const right = composing.raw.slice(composing.caret);
-    // Punctuation is shown as \text{,}; after it MathLive would switch to text mode and take the next
-    // part (and everything typed after) as text. The raw text stays math.
+    // After punctuation, shown as \text{,}, MathLive would go on in text mode: the raw text stays math.
     const insert = part => {
-      mathfield.insert(`\\textcolor{${RAW_COLOR}}{\\mathrm{${rawDisplay(part)}}}`, options);
+      mathfield.insert(`\\textcolor{${RAW_COLOR}}{\\mathrm{${rawDisplay(part)}}}`, { ...INSERT, mode: 'math', selectionMode: 'after' });
       if (mathfield.mode !== 'math') mathfield.mode = 'math';
     };
     if (left) insert(left);
@@ -3570,50 +2818,50 @@
     composing.preedit = shown;
   }
 
-  function removeInlinePreedit(state) {
-    if (state?.mode !== 'math' || state.end === undefined || !state.field?.isConnected) return;
-    state.field.focus();
-    mathfield = state.field;
+  function removeInlinePreedit(composition) {
+    if (!shownInLine(composition)) return;
+    composition.field.focus();
+    mathfield = composition.field;
     const model = fieldModel();
-    const first = model.at(state.start);
-    const fillsSlot = first?.type === 'first' && !first.parent?.isRoot && !model.at(state.end)?.rightSibling;
-    mathfield.selection = { ranges: [[state.start, state.end]] };
+    const first = model.at(composition.start);
+    const fillsSlot = first?.type === 'first' && !first.parent?.isRoot && !model.at(composition.end)?.rightSibling;
+    mathfield.selection = { ranges: [[composition.start, composition.end]] };
     if (fillsSlot) {
-      // Deleting a slot's whole content would delete its structure: put the empty slot back instead.
-      mathfield.insert('\\placeholder{}', { format: 'latex', insertionMode: 'replaceSelection', feedback: false });
-      selectPlaceholderAt(state.start + 1);
+      // Deleting a slot's whole content would delete its structure: the empty slot comes back instead.
+      mathfield.insert('\\placeholder{}', INSERT);
+      selectPlaceholderAt(composition.start + 1);
     } else {
       mathfield.executeCommand('deleteBackward');
     }
   }
 
   function closeComposition({ keepPreedit = false } = {}) {
-    const state = composing;
+    const composition = composing;
     composing = null;
     $('candidates').hidden = true;
-    if (!keepPreedit) removeInlinePreedit(state);
+    if (!keepPreedit) removeInlinePreedit(composition);
   }
 
   /** Takes a candidate; one picked from the list (`remember`) comes first for its letters next time. */
   function chooseCandidate(entry, { remember = false } = {}) {
-    const state = composing;
-    if (!state || !entry) { closeComposition(); return; }
-    if (remember) rememberCandidate(state.text, entry);
-    if (state.mode === 'code') {
+    const composition = composing;
+    if (!composition || !entry) { closeComposition(); return; }
+    if (remember) rememberCandidate(composition.text, entry);
+    if (composition.mode === 'code') {
       closeComposition();
       codeArea.focus();
-      codeArea.setRangeText('', state.start, codeArea.selectionStart, 'end');
+      codeArea.setRangeText('', composition.start, codeArea.selectionStart, 'end');
       insertIntoCode(entry.item ? entry.item.latex : entry.latex);
       return;
     }
     // The candidate takes the place of the command before the caret, from its backslash on.
     const command = commandBeforeCaret() ?? { at: 0 };
-    const before = state.raw.slice(0, command.at);
-    const after = state.raw.slice(state.caret);
+    const before = composition.raw.slice(0, command.at);
+    const after = composition.raw.slice(composition.caret);
     if (keepsName(entry)) {
-      // A font command or accent stays raw text, \\mathrm{|}, while its argument is typed.
+      // A font command or accent stays raw text, \mathrm{|}, while its argument is typed.
       const opening = `\\${entry.name}{`;
-      Object.assign(state, { raw: `${before}${opening}}${after}`, caret: before.length + opening.length, quiet: true, rawEntry: entry });
+      Object.assign(composition, { raw: `${before}${opening}}${after}`, caret: before.length + opening.length, quiet: true, rawEntry: entry });
       refreshComposition();
       return;
     }
@@ -3623,15 +2871,15 @@
       if (entry.item) insertItem(entry.item);
       else insertLatex(entry.latex);
     } else {
-      // Raw text around it becomes math with it, as in AxMath (\\alpha+\\be, Space: α+β).
+      // Raw text around it becomes math with it, as in AxMath (\alpha+\be, Space: α+β).
       insertLatex(`${before}${(entry.item?.latex ?? entry.latex).replace(/#@|#[0-9]/g, '#?')}${after}`);
     }
     settleAfterRaw();
   }
 
   /**
-   * Raw text has become math: what is typed next has no font, as in AxMath (MathLive would carry
-   * on the style of what was inserted: \d, Enter, x gave \mathrm{dx}). A caret in a slot keeps it.
+   * After raw text became math, what is typed next has no font, as in AxMath (MathLive would go on in
+   * the inserted style: \d, Enter, x gave \mathrm{dx}). A caret in a slot keeps the slot's.
    */
   function settleAfterRaw() {
     if (composing || !mathfield || !fieldModel()?.selectionIsCollapsed) return;
@@ -3647,7 +2895,7 @@
     const page = delta => { composing.page += delta; renderCandidates(); return true; };
     const choose = index => { chooseCandidate(composing.list[composing.page * PAGE_SIZE + index], { remember: true }); return true; };
     if (composing.mode === 'code') {
-      if (event.metaKey || event.ctrlKey || event.altKey) { closeComposition(); return false; }
+      if (!plain(event)) { closeComposition(); return false; }
       // Letters and Backspace edit the text itself; the input event refreshes the candidates.
       if (key === ' ') return composing.list.length ? choose(0) : (closeComposition(), false);
       if (/^[1-8]$/.test(key)) return composing.page * PAGE_SIZE + Number(key) - 1 < composing.list.length ? choose(Number(key) - 1) : false;
@@ -3656,9 +2904,8 @@
       if (key === ',' || key === 'PageUp') return page(-1);
       return false;
     }
-    // A bound shortcut is left to runShortcut (moves go through the raw text); any other leaves the
-    // raw text where it is and does its work.
-    if (event.metaKey || event.ctrlKey || event.altKey) {
+    // A bound shortcut is left to runShortcut; any other leaves the raw text where it is and does its work.
+    if (!plain(event)) {
       if (!keymap[comboFromEvent(event)]) parkComposition();
       return false;
     }
@@ -3716,107 +2963,6 @@
     } else {
       startComposition('code', match[1], start);
     }
-  }
-
-  // ---------------------------------------------------------------- web edition
-
-  // What the app's native side does, done in the browser: files, the clipboard, export, settings.
-  const download = (name, data, type) => {
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type }));
-    link.download = name;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  };
-  const EXPORT_MARGIN = 12; // As in the app.
-
-  /** The equation as a standalone SVG, sized in points like the app's. */
-  async function webSVG() {
-    const rendered = await window.vt.exportSVG({ latex: selectionLatex() ?? state.latex });
-    const width = rendered.width + 2 * EXPORT_MARGIN;
-    const height = rendered.height + 2 * EXPORT_MARGIN;
-    const svg = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}pt" height="${height}pt" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="white"/><g transform="translate(${EXPORT_MARGIN} ${EXPORT_MARGIN})">${rendered.svg}</g></svg>\n`;
-    return { svg, width, height, mathml: rendered.mathml };
-  }
-
-  async function webPNG(scale = 2) {
-    const { svg, width, height } = await webSVG();
-    const image = new Image();
-    image.src = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-    await image.decode();
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.ceil(width * scale);
-    canvas.height = Math.ceil(height * scale);
-    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-    URL.revokeObjectURL(image.src);
-    return new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-  }
-
-  function webOpen() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.vteq,.json,.tex,.latex,.txt';
-    input.addEventListener('change', async () => {
-      const file = input.files?.[0];
-      if (!file) return;
-      const text = await file.text();
-      try {
-        const data = /\.(vteq|json)$/i.test(file.name) ? JSON.parse(text) : { latex: text };
-        const settings = { fontSize: data.fontSize, color: data.colorHex, displayStyle: data.displayStyle, alignment: data.alignment };
-        await window.vt.setState({ latex: data.latex ?? '',
-          ...Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) });
-        toast(`Opened ${file.name}`);
-      } catch (error) {
-        toast(`Can't open ${file.name}`);
-      }
-    });
-    input.click();
-  }
-
-  async function webAction(name, payload) {
-    try {
-      switch (name) {
-        case 'new': await window.vt.setState({ latex: '' }); return;
-        case 'open': webOpen(); return;
-        case 'save': {
-          const document_ = { schemaVersion: 1, latex: state.latex, fontSize: state.fontSize, colorHex: state.color,
-            displayStyle: state.displayStyle, alignment: state.alignment, transparentBackground: false };
-          download('Equation.vteq', JSON.stringify(document_, null, 2), 'application/json');
-          return;
-        }
-        case 'copyLatex':
-          await navigator.clipboard.writeText(copyLatex());
-          toast('LaTeX copied');
-          return;
-        case 'copyImage':
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': webPNG() })]);
-          toast('Image copied');
-          return;
-        case 'export': {
-          const format = payload.format;
-          if (format === 'svg') download('Equation.svg', (await webSVG()).svg, 'image/svg+xml');
-          else if (format === 'png') download('Equation.png', await webPNG(), 'image/png');
-          else if (format === 'latex') download('Equation.tex', standaloneTeX(), 'text/x-tex');
-          else if (format === 'mathml') download('Equation.mml', (await webSVG()).mathml, 'application/mathml+xml');
-          return;
-        }
-        default:
-      }
-    } catch (error) {
-      toast(error?.message || 'This needs the Mac app.');
-    }
-  }
-
-  function webBridge(type, payload) {
-    if (type === 'action') webAction(payload.name, payload);
-    else if (type === 'theme') { try { localStorage.setItem('vt.theme', payload.mode); } catch (_) { /* Optional. */ } }
-    else if (type === 'saveShortcuts') { try { localStorage.setItem('vt.shortcuts', JSON.stringify(payload.overrides)); } catch (_) { /* Optional. */ } }
-    else if (type === 'candidateMemory') { try { localStorage.setItem('vt.candidates', payload.memory); } catch (_) { /* Optional. */ } }
-  }
-
-  if (!IN_APP) {
-    try { window.VT_USER_SHORTCUTS ??= JSON.parse(localStorage.getItem('vt.shortcuts') || '{}'); } catch (_) { /* Optional. */ }
-    document.documentElement.classList.add('web-edition'); // PDF export and the like are the app's.
   }
 
   // ---------------------------------------------------------------- matching brackets
@@ -3965,258 +3111,127 @@
 
   // ---------------------------------------------------------------- keyboard
 
+  const ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+
   window.addEventListener('keydown', event => {
     if ($('matrix-dialog').open) return;
     if (recording) return handleRecordingKey(event);
-    if (pendingFocus && !event.metaKey && !event.ctrlKey && !event.altKey && !composing &&
-        !event.composedPath().includes(pendingFocus) && (event.key.length === 1 || event.key === 'Backspace')) {
+    const { key } = event;
+    const inLine = !!lineOf(event);
+    if (pendingFocus && plain(event) && !composing && !event.composedPath().includes(pendingFocus) &&
+        (key.length === 1 || key === 'Backspace')) {
       // The line just focused doesn't have the keyboard yet.
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      inputKind = event.key === 'Backspace' ? 'deleting' : 'typing';
+      consume(event);
+      inputKind = key === 'Backspace' ? 'deleting' : 'typing';
       mathfield = pendingFocus;
-      if (event.key === '\\') startComposition('math');
-      else if (event.key === '^' || event.key === '_') insertLatex(`${event.key}{#0}`);
-      else if (event.key === 'Backspace') { if (!backspace()) pendingFocus.executeCommand('deleteBackward'); }
-      else pendingFocus.executeCommand(['typedText', event.key]);
+      if (key === '\\') startComposition('math');
+      else if (key === '^' || key === '_') insertLatex(`${key}{#0}`);
+      else if (key === 'Backspace') { if (!backspace()) pendingFocus.executeCommand('deleteBackward'); }
+      else pendingFocus.executeCommand(['typedText', key]);
       syncFromField();
       return;
     }
-    if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) {
-      const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
-      inputKind = plain && event.key.length === 1 && !composing ? 'typing'
-        : plain && (event.key === 'Backspace' || event.key === 'Delete') ? 'deleting' : 'other';
+    if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(key)) {
+      inputKind = plain(event) && key.length === 1 && !composing ? 'typing'
+        : plain(event) && (key === 'Backspace' || key === 'Delete') ? 'deleting' : 'other';
       if (inputKind === 'other') history.lastKind = null; // Moving the caret ends a run of typing.
     }
-    if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey &&
-        ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key) &&
-        lines.some(field => event.composedPath().includes(field)) && extendAcrossLines(keyName(event))) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    if (event.shiftKey && plain(event) && ARROWS.includes(key) && inLine && extendAcrossLines(keyName(event))) {
+      consume(event);
       return;
     }
-    if (allSelected && keyName(event) && !['cmd+a', 'cmd+c', 'cmd+t', 'cmd+v', 'cmd+x'].includes(comboFromEvent(event)) &&
-        !keymap[comboFromEvent(event)]) {
-      const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
-      if (plain && (event.key === 'Backspace' || event.key === 'Delete')) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+    const combo = comboFromEvent(event);
+    if (span && keyName(event) && !['cmd+a', 'cmd+c', 'cmd+t', 'cmd+v', 'cmd+x'].includes(combo) && !keymap[combo]) {
+      // A key over a selection across lines.
+      if (plain(event) && (key === 'Backspace' || key === 'Delete')) {
+        consume(event);
         replaceSpan('');
         return;
       }
-      if (plain && BRACKETS[event.key] && !composing && fieldModel()?.mode !== 'text') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        bracketSpan(event.key); // The selection goes inside the brackets.
+      if (plain(event) && BRACKETS[key] && !composing && fieldModel()?.mode !== 'text') {
+        consume(event);
+        bracketSpan(key);
         return;
       }
-      if (plain && event.key.length === 1 && event.key !== '\\') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+      if (plain(event) && key.length === 1 && key !== '\\') {
+        consume(event);
         replaceSpan('');
-        mathfield.executeCommand(['typedText', event.key]); // The character takes the selection's place.
+        mathfield.executeCommand(['typedText', key]);
         syncFromField();
         return;
       }
-      if (!event.metaKey && !event.ctrlKey && ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(event.key)) {
-        // An arrow collapses the selection to its start or end.
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        const edge = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? span.from : span.to;
-        setAllSelected(false, null);
+      if (!event.metaKey && !event.ctrlKey && ARROWS.includes(key)) { // To the selection's start or end.
+        consume(event);
+        const edge = ['ArrowLeft', 'ArrowUp'].includes(key) ? span.from : span.to;
+        endSpan(null);
         focusAt(edge.line, edge.offset);
         return;
       }
-      setAllSelected(false);
+      endSpan();
     }
     if (composing && handleCompositionKey(event)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      consume(event);
       return;
     }
-    // Brackets come in pairs, as in classic editors: ( [ { insert \left…\right with the caret inside,
-    // or around the selection; typed at the end of such a bracket's contents, its closing one steps out.
-    if (BRACKETS[event.key] && !event.metaKey && !event.ctrlKey && !event.altKey && !composing &&
-        lines.some(field => event.composedPath().includes(field)) && fieldModel()?.mode !== 'text' && typeBracket(event.key)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    // ( [ { make a \left…\right pair, around the selection or with the caret inside, as in classic editors.
+    if (BRACKETS[key] && plain(event) && !composing && inLine && fieldModel()?.mode !== 'text' && typeBracket(key)) {
+      consume(event);
       return;
     }
     noteSlotStyle(event);
-    // Typed ^ and _ make scripts the way the script shortcuts do.
-    if ((event.key === '^' || event.key === '_') && !event.metaKey && !event.ctrlKey && !event.altKey &&
-        lines.some(field => event.composedPath().includes(field)) &&
-        (fieldModel()?.selectionIsCollapsed || fieldModel()?.selectionIsPlaceholder)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      insertLatex(`${event.key}{#0}`);
+    // Typed ^ and _ make scripts as the script shortcuts do; a typed \ starts raw text.
+    const model = fieldModel();
+    if ((key === '^' || key === '_') && plain(event) && inLine && model && !hasSelection(model)) {
+      consume(event);
+      insertLatex(`${key}{#0}`);
       return;
     }
-    if (event.key === '\\' && !event.metaKey && !event.ctrlKey && !event.altKey &&
-        lines.some(field => event.composedPath().includes(field))) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    if (key === '\\' && plain(event) && inLine) {
+      consume(event);
       startComposition('math');
       return;
     }
     if (!$('shortcuts').hidden) {
-      if (event.key === 'Escape') { $('shortcuts').hidden = true; mathfield?.focus(); event.preventDefault(); }
+      if (key === 'Escape') { $('shortcuts').hidden = true; mathfield?.focus(); event.preventDefault(); }
       return;
     }
-    const key = keyName(event);
-    if (greekPending && key) {
+    const name = keyName(event);
+    if (greekPending && name) {
       setGreekPending(false);
-      const entry = VT_GREEK_KEYS[key];
-      if (entry && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      const entry = VT_GREEK_KEYS[name];
+      if (entry && plain(event)) {
         event.preventDefault();
         event.stopPropagation();
         insertLatex(entry[event.shiftKey ? 1 : 0]);
         return;
       }
     }
-    const combo = comboFromEvent(event);
     if (combo && keymap[combo] && runShortcut(combo)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      consume(event);
       return;
     }
-    const inField = lines.some(field => event.composedPath().includes(field));
-    if (inField && !event.ctrlKey && !event.altKey && !event.metaKey && handleEditingKey(event, key)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }
+    if (inLine && plain(event) && handleEditingKey(event, name)) consume(event);
   }, true);
 
   // ---------------------------------------------------------------- export rendering
 
-  function plainError(error) {
-    return String(error?.message || error || 'Unable to typeset this equation.').replace(/^Error:\s*/, '');
-  }
-
-  function resetTeXState() {
-    // MathJax keeps \newcommand definitions between conversions; every render starts clean.
-    for (const map of dynamicTeXMaps) map.map.clear();
-    MathJax.texReset();
-  }
-
-  function normalizedColor(value) {
-    const color = String(value).trim();
-    if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('Choose a valid equation color.');
-    return color.toUpperCase();
-  }
-
+  /** `update` checked and laid over `base`. */
   function normalizedState(update, base = state) {
-    const next = { latex: base.latex, fontSize: base.fontSize, color: base.color, displayStyle: base.displayStyle,
-      alignment: base.alignment };
+    const next = { ...base };
     if (Object.hasOwn(update, 'latex')) next.latex = String(update.latex ?? '');
     if (next.latex.length > 100000) throw new Error('The equation exceeds the 100,000 character limit.');
     if (Object.hasOwn(update, 'fontSize')) next.fontSize = Number(update.fontSize);
     if (!Number.isFinite(next.fontSize) || next.fontSize < 8 || next.fontSize > 240) {
       throw new Error('Font size must be between 8 and 240 pixels.');
     }
-    if (Object.hasOwn(update, 'color')) next.color = normalizedColor(update.color);
+    if (Object.hasOwn(update, 'color')) {
+      next.color = String(update.color).trim();
+      if (!/^#[0-9a-f]{6}$/i.test(next.color)) throw new Error('Choose a valid equation color.');
+      next.color = next.color.toUpperCase();
+    }
     if (Object.hasOwn(update, 'displayStyle')) next.displayStyle = !!update.displayStyle;
     if (Object.hasOwn(update, 'alignment')) next.alignment = update.alignment === 'equals' ? 'equals' : 'left';
     return next;
-  }
-
-  /** The web edition's LaTeX file, as the app's (EquationDocument.standaloneTeX). */
-  function standaloneTeX() {
-    const packages = ['amsmath', 'amssymb', 'xcolor', 'fix-cm'];
-    if (/\\(?:a|b)?contract(?:ion|ed)\b|\\nomathglue\b/.test(state.latex)) packages.push('simplewick');
-    if (/\\wick\b/.test(state.latex)) packages.push('simpler-wick');
-    if (/\\slashed\b/.test(state.latex)) packages.push('slashed');
-    return '\\documentclass[preview,border=2pt]{standalone}\n' +
-      '\\usepackage{' + packages.join(',') + '}\n\\setcounter{MaxMatrixCols}{20}\n' +
-      '\\providecommand{\\placeholder}[1]{\\square}\n\\providecommand{\\vtraw}[1]{\\mathrm{#1}}\n' +
-      '\\definecolor{ink}{HTML}{' + state.color.slice(1) + '}\n\\begin{document}\n' +
-      '\\color{ink}\\fontsize{' + state.fontSize + '}{' + state.fontSize * 1.2 + '}\\selectfont\n' +
-      '\\everymath{' + (state.displayStyle ? '\\displaystyle' : '\\textstyle') + '}\n$' +
-      documentTeX(state.latex, state.displayStyle, state.alignment) + '$\n\\end{document}\n';
-  }
-
-  /**
-   * One TeX expression for the whole document: several lines become a left-aligned array, or one
-   * aligned at = (see alignLines) whose first column ends where each line's relation starts.
-   */
-  function documentTeX(latex, displayStyle, alignment = 'left') {
-    // Trailing whitespace goes, except an escaped space (\ ) that the user typed.
-    const trim = line => line.replace(/^\s+/, '').replace(/(?<!\\)\s+$/, '');
-    const rows = splitLines(cleanLatex(latex)).map(line => trim(portableLatex(line)));
-    // Blank lines between equations are kept, one line high; blank lines around them are not.
-    while (rows.length && !rows[0]) rows.shift();
-    while (rows.length && !rows.at(-1)) rows.pop();
-    const parts = rows.map(line => line || '\\strut')
-      // An empty slot inside \text{} would put a math symbol in text mode.
-      .map(line => line.replace(/\\text\{\\placeholder\{\}\}/g, '\\placeholder{}'));
-    if (parts.length <= 1) return parts[0] ?? '';
-    const style = displayStyle ? '\\displaystyle ' : '';
-    const splits = parts.map(alignmentIndex);
-    if (alignment === 'equals' && splits.some(at => at >= 0)) {
-      // An empty relation after the left side keeps TeX's space before the relation that starts the
-      // right. MathJax has no @{} between columns: the right side starts back over the 1em between them.
-      const rows = parts.map((line, index) => {
-        const at = Math.max(0, splits[index]);
-        const left = line.slice(0, at).trim();
-        const right = line.slice(at);
-        return `${left ? `${style}${left}\\mathrel{}` : ''}&${right === '\\strut' ? right : `${style}\\mkern-18mu ${right}`}`;
-      });
-      return `\\begin{array}{rl}${rows.join(' \\\\[0.4em] ')}\\end{array}`;
-    }
-    return `\\begin{array}{l}${parts.map(line => style + line).join(' \\\\[0.4em] ')}\\end{array}`;
-  }
-
-  async function buildResult(snapshot) {
-    const latex = documentTeX(snapshot.latex, snapshot.displayStyle, snapshot.alignment);
-    if (!latex) return { valid: false, empty: true, error: 'The equation is empty.' };
-    try {
-      resetTeXState();
-      const output = await MathJax.tex2svgPromise(latex, {
-        display: snapshot.displayStyle, em: snapshot.fontSize, ex: snapshot.fontSize * 0.442,
-        containerWidth: 100000, lineWidth: 100000,
-      });
-      const source = output.querySelector('svg');
-      if (!source || output.querySelector('[data-mml-node="merror"]')) throw new Error('The equation could not be typeset.');
-      if (source.querySelector('foreignObject, image')) throw new Error('The equation contains unsupported content.');
-      const svg = source.cloneNode(true);
-      const bounds = drawnBounds(source);
-      if (!bounds || bounds.length !== 4 || !bounds.every(Number.isFinite) || bounds[2] <= 0 || bounds[3] <= 0) {
-        throw new Error('The equation has no visible content.');
-      }
-      const padding = 2;
-      const unitsPerPixel = 1000 / snapshot.fontSize;
-      const width = Math.ceil(bounds[2] / unitsPerPixel + padding * 2);
-      const height = Math.ceil(bounds[3] / unitsPerPixel + padding * 2);
-      svg.setAttribute('viewBox', `${bounds[0] - padding * unitsPerPixel} ${bounds[1] - padding * unitsPerPixel} ${width * unitsPerPixel} ${height * unitsPerPixel}`);
-      svg.setAttribute('width', String(width));
-      svg.setAttribute('height', String(height));
-      svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-      svg.setAttribute('role', 'img');
-      svg.setAttribute('color', snapshot.color);
-      svg.setAttribute('fill', snapshot.color);
-      svg.removeAttribute('style');
-      svg.removeAttribute('focusable');
-      // Resolve currentColor so the file renders identically outside this page.
-      for (const element of [svg, ...svg.querySelectorAll('*')]) {
-        for (const attribute of ['fill', 'stroke', 'color']) {
-          if (/currentColor/i.test(element.getAttribute(attribute) || '')) element.setAttribute(attribute, snapshot.color);
-        }
-        const style = element.getAttribute('style');
-        if (style) element.setAttribute('style', style.replace(/currentColor/gi, snapshot.color));
-      }
-      resetTeXState();
-      const mathml = await MathJax.tex2mmlPromise(latex, { display: snapshot.displayStyle });
-      return { valid: true, svg: new XMLSerializer().serializeToString(svg), width, height, mathml };
-    } catch (error) {
-      return { valid: false, empty: false, error: plainError(error) };
-    }
-  }
-
-  function queueRender(snapshot) {
-    // MathJax's TeX input has shared state, so conversions run one at a time.
-    const task = renderQueue.catch(() => {}).then(() => buildResult(snapshot));
-    renderQueue = task;
-    return task;
   }
 
   // ---------------------------------------------------------------- startup
@@ -4230,29 +3245,21 @@
     await customElements.whenDefined('math-field');
 
     scratchField = await createField({ scratch: true });
-    placeholderClass(); // Sizes the slots before the first line renders.
-    centerArrays();
-    drawCancels();
-    steadyFractions();
-    measureRows();
+    Placeholder = VTLayout.install((latex, type) => { // Before the first line renders.
+      scratchField.setValue(latex, { silenceNotifications: true });
+      return fieldModel(scratchField)?.root.body.find(atom => atom.type === type)?.constructor ?? null;
+    });
     mathfield = await insertLine(0);
     resetHistory();
 
     await MathJax.startup.promise;
-    const handlers = MathJax.startup.document.inputJax.find(jax => jax.name === 'TeX').parseOptions.handlers;
-    dynamicTeXMaps = ['new-Command', 'new-Delimiter', 'new-Environment']
-      .map(name => handlers.retrieve(name)).filter(map => map?.map instanceof Map);
 
     applyPresentation();
     overrides = sanitizeOverrides(window.VT_USER_SHORTCUTS || {});
     renderPalette();
     rebuildKeymap();
-    let category = VT_PALETTE[0].id;
-    try { category = localStorage.getItem('vt.category') || category; } catch (_) { /* Optional. */ }
-    if (VT_PALETTE.some(entry => entry.id === category)) {
-      const group = strip.querySelector(`[data-category="${category}"]`);
-      strip.scrollLeft = group.offsetLeft - strip.offsetLeft - 8;
-    }
+    const category = strip.querySelector(`[data-category="${CSS.escape(stored('vt.category') || VT_PALETTE[0].id)}"]`);
+    if (category) strip.scrollLeft = category.offsetLeft - strip.offsetLeft - 8;
     syncTabToScroll();
     mathfield.focus();
     post('ready', { mathlive: MathfieldElement.version, mathjax: MathJax.version });
@@ -4263,7 +3270,7 @@
   });
   ready.catch(() => {});
 
-  // ---------------------------------------------------------------- UI wiring
+  // ---------------------------------------------------------------- controls
 
   $('font-size').replaceChildren(...FONT_SIZES.map(size => new Option(`${size} pt`, String(size))));
   $('font-size').addEventListener('change', event => {
@@ -4279,18 +3286,15 @@
     notifyChange();
   });
 
-  for (const button of document.querySelectorAll('[data-action]')) {
-    button.addEventListener('mousedown', event => event.preventDefault());
-    button.addEventListener('click', () => post('action', { name: button.dataset.action }));
-  }
-  for (const button of document.querySelectorAll('#toolbar [data-command]')) {
-    button.addEventListener('mousedown', event => event.preventDefault());
-    button.addEventListener('click', () => COMMANDS[button.dataset.command]());
-  }
-  for (const button of document.querySelectorAll('.segmented button')) {
-    button.addEventListener('mousedown', event => event.preventDefault());
-    button.addEventListener('click', () => setMode(button.dataset.mode, { focus: true }));
-  }
+  const onClick = (selector, action) => {
+    for (const button of document.querySelectorAll(selector)) {
+      keepFocus(button);
+      button.addEventListener('click', () => action(button));
+    }
+  };
+  onClick('[data-action]', button => post('action', { name: button.dataset.action }));
+  onClick('#toolbar [data-command]', button => COMMANDS[button.dataset.command].run());
+  onClick('.segmented button', button => setMode(button.dataset.mode, { focus: true }));
 
   const exportMenu = $('export-menu');
   $('export-button').addEventListener('click', event => {
@@ -4306,160 +3310,114 @@
       post('action', { name: 'export', format: button.dataset.format });
     });
   }
-  // A paste replaces a selection across lines (pasted lines become lines).
+
+  $('shortcut-filter').addEventListener('input', renderShortcutList);
+  $('shortcuts-done').addEventListener('click', () => { $('shortcuts').hidden = true; mathfield?.focus(); });
+  $('shortcuts-reset').addEventListener('click', () => {
+    overrides = {};
+    saveOverrides();
+    renderShortcutList();
+    toast('Default shortcuts restored');
+  });
+
+  // The bottom pane's height, dragged at the splitter.
+  const setBottomHeight = height => {
+    const clamped = Math.max(250, Math.min(innerHeight - 140, height));
+    document.documentElement.style.setProperty('--bottom-height', `${clamped}px`);
+    return clamped;
+  };
+  if (Number(stored('vt.bottomHeight'))) setBottomHeight(Number(stored('vt.bottomHeight')));
+  if (Number(stored('vt.zoom'))) ui.zoom = Math.min(ZOOM_RANGE[1], Math.max(ZOOM_RANGE[0], Number(stored('vt.zoom'))));
+  $('splitter').addEventListener('pointerdown', event => {
+    const splitter = event.currentTarget;
+    splitter.setPointerCapture(event.pointerId);
+    const startY = event.clientY;
+    const startHeight = $('bottom').getBoundingClientRect().height;
+    const move = moveEvent => store('vt.bottomHeight', String(setBottomHeight(startHeight + startY - moveEvent.clientY)));
+    splitter.addEventListener('pointermove', move);
+    splitter.addEventListener('pointerup', () => splitter.removeEventListener('pointermove', move), { once: true });
+  });
+
+  strip.addEventListener('scroll', syncTabToScroll, { passive: true });
+  strip.addEventListener('wheel', event => { // A vertical wheel scrolls the strip sideways.
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      strip.scrollLeft += event.deltaY;
+      event.preventDefault();
+    }
+  }, { passive: false });
+
+  codeArea.addEventListener('input', () => {
+    updateCodeComposition();
+    clearTimeout(codeTimer);
+    codeTimer = setTimeout(applyCodeNow, 40);
+  });
+  codeArea.addEventListener('blur', () => { if (composing?.mode === 'code') closeComposition(); });
+  codeArea.addEventListener('keydown', event => {
+    if (event.key === 'Tab' && plain(event)) {
+      event.preventDefault();
+      codeArea.setRangeText('  ', codeArea.selectionStart, codeArea.selectionEnd, 'end');
+      codeArea.dispatchEvent(new Event('input'));
+    }
+  });
+  window.addEventListener('blur', closeComposition);
+
+  // A paste replaces a selection across lines (pasted lines become lines); a cut takes it.
   document.addEventListener('paste', event => {
-    if (!allSelected || codeFocused()) return;
-    const text = event.clipboardData?.getData('text/plain');
+    const text = span && !codeFocused() && event.clipboardData?.getData('text/plain');
     if (!text) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    consume(event);
     replaceSpan(text);
   }, true);
-
-  // A cut takes a selection across lines.
   document.addEventListener('cut', event => {
-    if (!allSelected || codeFocused()) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    if (!span || codeFocused()) return;
+    consume(event);
     event.clipboardData?.setData('text/plain', spanLatex());
     replaceSpan('');
   }, true);
 
-  // A click on the raw text being typed moves its caret there; a click anywhere else leaves the
-  // raw text in the equation (as in AxMath) and places the caret as usual. A click on raw text left
-  // in the equation opens it with the caret at the click. Positions come from the glyphs under the
-  // pointer: when the click is handled, MathLive (in WebKit) has not placed its caret yet.
-  // Registered before the drag code's own pointerdown handler, which must not see a click it takes.
-  document.addEventListener('pointerdown', event => {
-    if ($('candidates').contains(event.target) || !lines.some(field => event.composedPath().includes(field))) return;
-    const state = composing?.mode === 'math' ? composing : null;
-    const point = { x: event.clientX, y: event.clientY };
-    if (state) {
-      const index = preeditIndexAt(state, point.x, point.y);
-      if (index === null) {
-        // This click is ours: the raw text stays, then the caret goes where the click was (left to
-        // MathLive or the drag code, the click would be measured against the line before the change).
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        const target = lines.find(field => event.composedPath().includes(field));
-        parkComposition();
-        requestAnimationFrame(() => {
-          const line = lines.indexOf(target);
-          if (line < 0) return;
-          const offset = target.getOffsetFromPoint?.(point.x, point.y) ?? -1;
-          focusAt(line, offset >= 0 ? offset : offsetAtX(target, point.x));
-          syncFromField();
-        });
-        return;
-      }
-      afterPointer(() => {
-        if (composing !== state) return;
-        state.caret = index;
-        state.preedit = null; // Drawn again, which puts MathLive's caret there too.
-        refreshComposition();
-      });
-      return;
-    }
-    afterPointer(() => {
-      const model = fieldModel();
-      const hit = !composing && model && rawAtPoint(model, point.x, point.y);
-      if (hit) openRaw(hit.atom, hit.index);
-    });
-  }, true);
+  // WebKit's menu offers Reload, which would discard the equation: text fields alone keep a menu.
+  document.addEventListener('contextmenu', event => { if (!event.target.closest('textarea, input')) event.preventDefault(); });
 
-  // Captured: MathLive keeps pointer events inside a line to itself. The other lines' selections
-  // collapse once the click has moved the focus (changing them earlier would keep it where it was).
-  document.addEventListener('pointerdown', event => {
-    inputKind = 'other';
-    history.lastKind = null; // A click ends a run of typing.
-    const clicked = lines.find(field => event.composedPath().includes(field)) ?? null;
-    const target = clicked ?? (event.composedPath().includes(canvas) ? lineBeside(event.clientY) : null);
-    if (target && event.button === 0 && event.shiftKey && mathfield && (allSelected || target !== mathfield)) {
-      // ⇧-click in another line: the selection runs from where it began to the click.
+  // The native host limits input methods to Roman keyboards while the equation has focus.
+  document.addEventListener('focusin', () => post('focus', { math: document.activeElement?.tagName === 'MATH-FIELD' }));
+
+  // A font that arrives after a line is drawn (KaTeX's larger sizes, as for ∫) moves the glyphs
+  // without MathLive drawing the line again: the lower caret follows them.
+  document.fonts?.addEventListener?.('loadingdone', () => lines.forEach(drawCaret));
+
+  // A swipe over a line scrolls the canvas, not the line. A pinch zooms the canvas: in WebKit it
+  // comes as gesture events, elsewhere as wheel events with Ctrl (as ⌃-scrolling does).
+  let gestureZoom = null; // The zoom when the pinch began.
+  canvas.addEventListener('wheel', event => {
+    if (event.ctrlKey) {
       event.preventDefault();
-      event.stopImmediatePropagation();
-      const anchor = allSelected ? span.anchor : topLevelPosition(mathfield, false);
-      setSpan(anchor, { line: lines.indexOf(target), offset: offsetAtX(target, event.clientX) });
-      requestAnimationFrame(() => paintSpan({ redraw: true }));
-      return;
+      event.stopPropagation();
+      if (gestureZoom !== null) return;
+      const delta = Math.max(-10, Math.min(10, event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY));
+      setZoom(ui.zoom * Math.exp(-delta * 0.01), { x: event.clientX, y: event.clientY });
+    } else if (lineOf(event)) {
+      event.stopPropagation();
     }
-    if (event.button === 0 && !event.shiftKey && event.isPrimary !== false && lines.length &&
-        (clicked || event.target === canvas || event.target === fieldHost)) {
-      // A drag may go on into other lines; it is anchored where the press was. Within a line MathLive
-      // tracks it until it leaves the line; beside or below the lines it is ours from the start.
-      drag = {
-        pointerId: event.pointerId, id: ++dragCount, field: clicked, owned: !clicked,
-        anchor: clicked ? { line: lines.indexOf(clicked), offset: offsetAtX(clicked, event.clientX) }
-          : positionAt(event.clientX, event.clientY),
-      };
-    }
-    // A click in the equation area ends any selection elsewhere (the toolbar and palette keep it:
-    // they act on it). The line clicked, or beside the click, keeps its caret; below the lines, the last.
-    if (event.shiftKey || !event.composedPath().includes(canvas)) return;
-    const kept = clicked ?? lineBeside(event.clientY) ?? lines.at(-1);
-    if (allSelected) setAllSelected(false, kept, false); // At once: a key typed right after the click must not replace everything.
-    document.addEventListener('pointerup', () => setTimeout(() => { if (!allSelected) collapseLines(kept); }),
-      { once: true, capture: true });
-  }, true);
+  }, { capture: true, passive: false });
+  canvas.addEventListener('gesturestart', event => { event.preventDefault(); gestureZoom = ui.zoom; });
+  canvas.addEventListener('gesturechange', event => {
+    event.preventDefault();
+    if (gestureZoom === null || !Number.isFinite(event.scale)) return;
+    setZoom(gestureZoom * event.scale, Number.isFinite(event.clientX) ? { x: event.clientX, y: event.clientY } : null);
+  });
+  canvas.addEventListener('gestureend', event => { event.preventDefault(); gestureZoom = null; });
 
-  // Dragging from one line into others selects across them, as in classic editors. One gesture at a
-  // time (by pointer id); once it leaves its line, the selection has one owner: this code.
-  let drag = null;
-  let dragCount = 0;
+  // ---------------------------------------------------------------- hit testing
 
-  /** The position {line, offset} under a point: above the lines, the start; below them, the end. */
-  function positionAt(x, y) {
-    const first = lines[0].getBoundingClientRect();
-    const last = lines.at(-1).getBoundingClientRect();
-    if (y < first.top) return { line: 0, offset: 0 };
-    if (y >= last.bottom) return { line: lines.length - 1, offset: lines.at(-1).lastOffset };
-    const field = lineAt(y);
-    return { line: lines.indexOf(field), offset: offsetAtX(field, x) };
-  }
-
-  /** Moves the drag's end to the point; the first move out of the starting line takes the drag over. */
-  function dragTo(x, y) {
-    const focus = positionAt(x, y);
-    if (!drag.owned) {
-      if (focus.line === drag.anchor.line) return; // MathLive's own selection within its line.
-      // MathLive stops tracking (and releases the pointer) on a cancel; from now on only this code
-      // writes the selection, so the starting line no longer has two writers.
-      drag.owned = true;
-      drag.field?._mathfield?.field?.dispatchEvent(new PointerEvent('pointercancel', {
-        pointerId: drag.pointerId, bubbles: true, composed: true }));
-    }
-    if (focus.line === drag.anchor.line && focus.offset === drag.anchor.offset) {
-      if (allSelected) { setAllSelected(false, lines[focus.line]); lines[focus.line].position = focus.offset; }
-      return;
-    }
-    setSpan(drag.anchor, focus);
-    schedulePaint();
-  }
-
-  /** Draws the spanning selection once per frame, for the gesture that asked (later ones skip it). */
-  function schedulePaint() {
-    if (drag.painting) return;
-    drag.painting = true;
-    const gesture = drag;
-    requestAnimationFrame(() => {
-      gesture.painting = false;
-      if (drag === gesture || drag === null) paintSpan({ redraw: true });
-    });
-  }
-
-  function endDrag() { drag = null; }
-
-  /** The top-level offset in `field` nearest to x (MathLive's own hit test needs the line focused). */
   /**
-   * Where a click or drag at (x, y) puts the caret in a line: of the positions the caret can take,
-   * the one drawn nearest the point, a position being a vertical stroke as tall as its row.
-   * MathLive takes the element nearest the point and one side of it instead, so some positions
-   * could not be clicked at all: between \right) and \left\langle, or after \middle| (the element
-   * nearest there is in a bracket). Used by MathLive itself (see scripts/patches/mathlive-clicks.py).
+   * Where a click at (x, y) puts the caret in a line: the caret position (a stroke as tall as its row)
+   * drawn nearest the point. MathLive takes the nearest element and one side of it, so some positions
+   * could not be clicked: between \right) and \left\langle, after \middle|. MathLive calls it (see
+   * scripts/patches/mathlive-clicks.py).
    */
   function caretOffsetAt(mf, x, y) {
     const model = mf?.model;
-    const content = mf?.field; // MathLive's content element, holding the rendered atoms.
+    const content = mf?.field; // MathLive's element holding the rendered atoms.
     if (!model || !content) return -1;
     const join = (a, b) => (!a ? b : !b ? a
       : { left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) });
@@ -4478,11 +3436,10 @@
       }
       return extents.get(atom);
     };
-    const rows = new Map();
+    const rows = new Map(); // parent → branch → box.
     const rowBox = atom => {
-      const key = atom.parent;
-      if (!rows.has(key)) rows.set(key, new Map());
-      const byBranch = rows.get(key);
+      if (!rows.has(atom.parent)) rows.set(atom.parent, new Map());
+      const byBranch = rows.get(atom.parent);
       const name = String(atom.parentBranch);
       if (!byBranch.has(name)) {
         let box = null;
@@ -4498,10 +3455,10 @@
       const atom = model.at(offset);
       if (!atom || captured(atom)) continue;
       const row = rowBox(atom);
-      // An element drawn without its own id (\middle|, drawn with its bracket) ends where the next begins.
-      const after = atom => (atom.rightSibling ? extent(atom.rightSibling)?.left : row?.right);
-      const at = atom.type === 'first' ? (atom.rightSibling ? extent(atom.rightSibling)?.left : row?.left)
-        : extent(atom)?.right ?? after(atom);
+      // An element drawn without an id of its own (\middle|, with its bracket) ends where the next begins.
+      const next = atom.rightSibling ? extent(atom.rightSibling)?.left : null;
+      const at = atom.type === 'first' ? (atom.rightSibling ? next : row?.left)
+        : extent(atom)?.right ?? (atom.rightSibling ? next : row?.right);
       if (!row || !Number.isFinite(at)) continue;
       const dy = y < row.top ? row.top - y : y > row.bottom ? y - row.bottom : 0;
       let depth = 0;
@@ -4513,6 +3470,7 @@
   }
   window.vtOffsetFromPoint = caretOffsetAt;
 
+  /** The top-level offset in a line nearest to x (MathLive's own hit test needs the line focused). */
   function offsetAtX(field, x) {
     const model = fieldModel(field);
     if (!model) return 0;
@@ -4525,47 +3483,28 @@
     }
     return offset;
   }
-  /** The line level with y, if any. */
-  function lineBeside(y) {
-    return lines.find(field => { const box = field.getBoundingClientRect(); return y >= box.top && y < box.bottom; }) ?? null;
-  }
 
-  function lineAt(y) {
-    const boxes = lines.map(field => field.getBoundingClientRect());
-    const index = boxes.findIndex(box => y >= box.top && y < box.bottom);
-    if (index >= 0) return lines[index];
-    return y < boxes[0].top ? lines[0] : lines.at(-1);
-  }
-  document.addEventListener('pointermove', event => {
-    if (!drag || event.pointerId !== drag.pointerId || !(event.buttons & 1)) return;
-    dragTo(event.clientX, event.clientY);
-  }, true);
-  document.addEventListener('pointerup', event => {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    dragTo(event.clientX, event.clientY); // The release point is the end, even without a move to it.
-    const owned = drag.owned;
-    endDrag();
-    if (owned && allSelected) requestAnimationFrame(() => paintSpan({ redraw: true }));
-  }, true);
-  // A gesture the system cancels, or a window left mid-drag, ends it; the selection stays as it is.
-  // (Our own cancel, sent to MathLive when taking a drag over, is not a real one.)
-  document.addEventListener('pointercancel', event => { if (event.isTrusted && event.pointerId === drag?.pointerId) endDrag(); }, true);
-  window.addEventListener('blur', endDrag);
-  /** Runs `action` once the current click is over (not when the system cancels it). */
-  function afterPointer(action) {
-    const done = () => { document.removeEventListener('pointercancel', cancel, true); setTimeout(action); };
-    const cancel = () => document.removeEventListener('pointerup', done, true);
-    document.addEventListener('pointerup', done, { once: true, capture: true });
-    document.addEventListener('pointercancel', cancel, { once: true, capture: true });
+  /** The line level with y, or null. */
+  const lineBeside = y => lines.find(field => { const box = field.getBoundingClientRect(); return y >= box.top && y < box.bottom; }) ?? null;
+
+  /** The line level with y, else the first or last. */
+  const lineAt = y => lineBeside(y) ?? (y < lines[0].getBoundingClientRect().top ? lines[0] : lines.at(-1));
+
+  /** The position {line, offset} under a point: above the lines, the start; below them, the end. */
+  function positionAt(x, y) {
+    if (y < lines[0].getBoundingClientRect().top) return { line: 0, offset: 0 };
+    if (y >= lines.at(-1).getBoundingClientRect().bottom) return { line: lines.length - 1, offset: lines.at(-1).lastOffset };
+    const field = lineAt(y);
+    return { line: lines.indexOf(field), offset: offsetAtX(field, x) };
   }
 
   /** The raw caret for a click on the raw text being typed (one atom per character), or null. */
-  function preeditIndexAt(state, x, y) {
-    if (!state.field?.isConnected || state.end === undefined) return null;
-    const model = fieldModel(state.field);
+  function preeditIndexAt(composition, x, y) {
+    if (!shownInLine(composition)) return null;
+    const model = fieldModel(composition.field);
     const boxes = [];
-    for (let offset = state.start + 1; offset <= state.end; offset += 1) {
-      boxes.push(state.field._mathfield.getHTMLElement?.(model.at(offset))?.getBoundingClientRect() ?? null);
+    for (let offset = composition.start + 1; offset <= composition.end; offset += 1) {
+      boxes.push(composition.field._mathfield.getHTMLElement?.(model.at(offset))?.getBoundingClientRect() ?? null);
     }
     const shown = boxes.filter(box => box && box.width > 0);
     if (!shown.length) return null;
@@ -4576,125 +3515,158 @@
     if (x < left || x > right || y < top || y > bottom) return null;
     let index = 0;
     boxes.forEach((box, at) => { if (box && box.width > 0 && x > box.left + box.width / 2) index = at + 1; });
-    return Math.min(index, state.raw.length);
+    return Math.min(index, composition.raw.length);
   }
 
+  // ---------------------------------------------------------------- pointer
+
+  /** Runs `action` once the current click is over (not when the system cancels it). */
+  function afterPointer(action) {
+    const done = () => { document.removeEventListener('pointercancel', cancel, true); setTimeout(action); };
+    const cancel = () => document.removeEventListener('pointerup', done, true);
+    document.addEventListener('pointerup', done, { once: true, capture: true });
+    document.addEventListener('pointercancel', cancel, { once: true, capture: true });
+  }
+
+  // A click on the raw text being typed moves its caret there; a click elsewhere leaves the raw text
+  // in the equation (as in AxMath) and places the caret as usual. A click on raw text left in the
+  // equation opens it at the click. The glyphs under the pointer tell where: when the click is
+  // handled, MathLive (in WebKit) has not placed its caret yet. Registered before the drag handler,
+  // which must not see a click this one takes.
+  document.addEventListener('pointerdown', event => {
+    const target = lineOf(event);
+    if ($('candidates').contains(event.target) || !target) return;
+    const composition = composing?.mode === 'math' ? composing : null;
+    const point = { x: event.clientX, y: event.clientY };
+    if (!composition) {
+      afterPointer(() => {
+        const model = fieldModel();
+        const hit = !composing && model && rawAtPoint(model, point.x, point.y);
+        if (hit) openRaw(hit.atom, hit.index);
+      });
+      return;
+    }
+    const index = preeditIndexAt(composition, point.x, point.y);
+    if (index === null) {
+      // The raw text stays, then the caret goes to the click (measured by MathLive or the drag code,
+      // the click would be against the line as it was before).
+      consume(event);
+      parkComposition();
+      requestAnimationFrame(() => {
+        const line = lines.indexOf(target);
+        if (line < 0) return;
+        const offset = target.getOffsetFromPoint?.(point.x, point.y) ?? -1;
+        focusAt(line, offset >= 0 ? offset : offsetAtX(target, point.x));
+        syncFromField();
+      });
+      return;
+    }
+    afterPointer(() => {
+      if (composing !== composition) return;
+      composition.caret = index;
+      composition.preedit = null; // Drawn again, which puts MathLive's caret there too.
+      refreshComposition();
+    });
+  }, true);
+
+  // Dragging from one line into others selects across them, as in classic editors. One gesture at a
+  // time (by pointer id): within its line MathLive tracks it, beside or below the lines this code
+  // does from the start, and once it leaves its line this code alone.
+  let drag = null;
+  let dragCount = 0;
+
+  // Captured: MathLive keeps pointer events in a line to itself.
+  document.addEventListener('pointerdown', event => {
+    endTypingRun();
+    const clicked = lineOf(event);
+    const inCanvas = event.composedPath().includes(canvas);
+    const target = clicked ?? (inCanvas ? lineBeside(event.clientY) : null);
+    if (target && event.button === 0 && event.shiftKey && mathfield && (span || target !== mathfield)) {
+      // ⇧-click in another line: the selection runs from where it began to the click.
+      consume(event);
+      setSpan(span ? span.anchor : topLevelPosition(mathfield, false), { line: lines.indexOf(target), offset: offsetAtX(target, event.clientX) });
+      requestAnimationFrame(() => paintSpan({ redraw: true }));
+      return;
+    }
+    if (event.button === 0 && !event.shiftKey && event.isPrimary !== false && lines.length &&
+        (clicked || event.target === canvas || event.target === fieldHost)) {
+      drag = {
+        pointerId: event.pointerId, id: ++dragCount, field: clicked, owned: !clicked,
+        anchor: clicked ? { line: lines.indexOf(clicked), offset: offsetAtX(clicked, event.clientX) }
+          : positionAt(event.clientX, event.clientY),
+      };
+    }
+    // A click in the equation area ends a selection across lines (the toolbar and palette act on it).
+    // The line clicked, or beside the click, keeps its caret; below the lines, the last. The others
+    // collapse once the click has moved the focus (earlier, the focus would stay).
+    if (event.shiftKey || !inCanvas) return;
+    const kept = clicked ?? lineBeside(event.clientY) ?? lines.at(-1);
+    if (span) endSpan(kept, false); // At once: a key typed right after must not replace everything.
+    document.addEventListener('pointerup', () => setTimeout(() => { if (!span) collapseLines(kept); }),
+      { once: true, capture: true });
+  }, true);
+
+  /** Moves the drag's end to the point; its first move out of the starting line takes it over. */
+  function dragTo(x, y) {
+    const focus = positionAt(x, y);
+    if (!drag.owned) {
+      if (focus.line === drag.anchor.line) return; // MathLive's own selection in its line.
+      // MathLive stops tracking (and releases the pointer) on a cancel: the line has one writer.
+      drag.owned = true;
+      drag.field?._mathfield?.field?.dispatchEvent(new PointerEvent('pointercancel', {
+        pointerId: drag.pointerId, bubbles: true, composed: true }));
+    }
+    if (focus.line === drag.anchor.line && focus.offset === drag.anchor.offset) {
+      if (span) { endSpan(lines[focus.line]); lines[focus.line].position = focus.offset; }
+      return;
+    }
+    setSpan(drag.anchor, focus);
+    if (drag.painting) return;
+    drag.painting = true; // Painted once per frame, for the gesture that asked.
+    const gesture = drag;
+    requestAnimationFrame(() => {
+      gesture.painting = false;
+      if (drag === gesture || drag === null) paintSpan({ redraw: true });
+    });
+  }
+
+  const endDrag = () => { drag = null; };
+  document.addEventListener('pointermove', event => {
+    if (drag && event.pointerId === drag.pointerId && event.buttons & 1) dragTo(event.clientX, event.clientY);
+  }, true);
+  document.addEventListener('pointerup', event => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    dragTo(event.clientX, event.clientY); // The release point is the end, even without a move to it.
+    const { owned } = drag;
+    endDrag();
+    if (owned && span) requestAnimationFrame(() => paintSpan({ redraw: true }));
+  }, true);
+  // A gesture the system cancels (not our own cancel), or a window left mid-drag, ends; the selection stays.
+  document.addEventListener('pointercancel', event => { if (event.isTrusted && event.pointerId === drag?.pointerId) endDrag(); }, true);
+  window.addEventListener('blur', endDrag);
+
   document.addEventListener('mousedown', event => {
-    if (composing && !$('candidates').contains(event.target) && !lines.some(field => event.composedPath().includes(field))) parkComposition();
+    if (composing && !$('candidates').contains(event.target) && !lineOf(event)) parkComposition();
     if (!exportMenu.hidden && !exportMenu.contains(event.target)) exportMenu.hidden = true;
     if (recording && !$('recorder').contains(event.target)) stopRecording();
   });
 
-  // A click below the last line puts the caret at the end of the document.
+  // A click beside a line puts the caret there in the line; below the lines, at the end.
   canvas.addEventListener('mousedown', event => {
-    if (event.target === canvas || event.target === fieldHost) {
-      event.preventDefault();
-      // Beside a line: the caret goes to that line's start or end; below the lines: to the end.
-      const beside = lineBeside(event.clientY);
-      if (beside) { focusAt(lines.indexOf(beside), offsetAtX(beside, event.clientX)); return; }
-      const last = lines.at(-1);
-      if (!last) return;
-      last.focus();
-      mathfield = last;
-      last.executeCommand('moveToMathfieldEnd');
-    }
+    if (event.target !== canvas && event.target !== fieldHost) return;
+    event.preventDefault();
+    const beside = lineBeside(event.clientY);
+    if (beside) { focusAt(lines.indexOf(beside), offsetAtX(beside, event.clientX)); return; }
+    const last = lines.at(-1);
+    if (!last) return;
+    last.focus();
+    mathfield = last;
+    last.executeCommand('moveToMathfieldEnd');
   });
-
-  // WebKit's default menu offers Reload, which would discard the equation; keep it for text fields only.
-  document.addEventListener('contextmenu', event => {
-    if (!event.target.closest('textarea, input')) event.preventDefault();
-  });
-
-  // The native host limits input methods to Roman keyboards while the equation has focus.
-  document.addEventListener('focusin', () => post('focus', { math: document.activeElement?.tagName === 'MATH-FIELD' }));
 
   canvas.addEventListener('pointerdown', () => { pointerHeld = true; }, { capture: true });
   for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { pointerHeld = false; }, { capture: true });
   window.addEventListener('blur', () => { pointerHeld = false; });
-  // A font that arrives after a line is drawn (KaTeX's larger sizes load when first used, as for ∫)
-  // moves the glyphs without MathLive drawing the line again: the lower caret follows them.
-  document.fonts?.addEventListener?.('loadingdone', () => lines.forEach(drawCaret));
-
-  // A swipe over a line scrolls the canvas, not the line (MathLive would scroll a line that overflows).
-  // A pinch zooms the canvas: in WebKit (the app, Safari) it comes as gesture events, elsewhere as
-  // wheel events with Ctrl, which is also ⌃-scrolling.
-  let gestureZoom = null; // The zoom when the pinch began.
-  canvas.addEventListener('wheel', event => {
-    if (event.ctrlKey) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (gestureZoom !== null) return;
-      const delta = Math.max(-10, Math.min(10, event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY));
-      setZoom(ui.zoom * Math.exp(-delta * 0.01), { x: event.clientX, y: event.clientY });
-    } else if (lines.some(field => event.composedPath().includes(field))) {
-      event.stopPropagation();
-    }
-  }, { capture: true, passive: false });
-  canvas.addEventListener('gesturestart', event => { event.preventDefault(); gestureZoom = ui.zoom; });
-  canvas.addEventListener('gesturechange', event => {
-    event.preventDefault();
-    if (gestureZoom === null || !Number.isFinite(event.scale)) return;
-    setZoom(gestureZoom * event.scale, Number.isFinite(event.clientX) ? { x: event.clientX, y: event.clientY } : null);
-  });
-  canvas.addEventListener('gestureend', event => { event.preventDefault(); gestureZoom = null; });
-
-  strip.addEventListener('scroll', syncTabToScroll, { passive: true });
-  // A vertical scroll wheel scrolls the strip sideways.
-  strip.addEventListener('wheel', event => {
-    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-      strip.scrollLeft += event.deltaY;
-      event.preventDefault();
-    }
-  }, { passive: false });
-
-  codeArea.addEventListener('input', () => {
-    updateCodeComposition();
-    clearTimeout(codeTimer);
-    codeTimer = setTimeout(applyCodeNow, 40);
-  });
-  codeArea.addEventListener('blur', () => { if (composing?.mode === 'code') closeComposition(); });
-  window.addEventListener('blur', closeComposition);
-  codeArea.addEventListener('keydown', event => {
-    if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      event.preventDefault();
-      codeArea.setRangeText('  ', codeArea.selectionStart, codeArea.selectionEnd, 'end');
-      codeArea.dispatchEvent(new Event('input'));
-    }
-  });
-
-  $('shortcut-filter').addEventListener('input', renderShortcutList);
-  $('shortcuts-done').addEventListener('click', () => { $('shortcuts').hidden = true; mathfield?.focus(); });
-  $('shortcuts-reset').addEventListener('click', () => {
-    overrides = {};
-    saveOverrides();
-    renderShortcutList();
-    toast('Default shortcuts restored');
-  });
-
-  // Resizable bottom pane.
-  const root = document.documentElement;
-  const setBottomHeight = height => {
-    const clamped = Math.max(250, Math.min(innerHeight - 140, height));
-    root.style.setProperty('--bottom-height', `${clamped}px`);
-    return clamped;
-  };
-  try { const saved = Number(localStorage.getItem('vt.bottomHeight')); if (saved) setBottomHeight(saved); } catch (_) { /* Optional. */ }
-  try {
-    const zoom = Number(localStorage.getItem('vt.zoom'));
-    if (zoom) ui.zoom = Math.min(ZOOM_RANGE[1], Math.max(ZOOM_RANGE[0], zoom));
-  } catch (_) { /* Optional. */ }
-  $('splitter').addEventListener('pointerdown', event => {
-    const splitter = event.currentTarget;
-    splitter.setPointerCapture(event.pointerId);
-    const startY = event.clientY;
-    const startHeight = $('bottom').getBoundingClientRect().height;
-    const move = moveEvent => {
-      const height = setBottomHeight(startHeight + startY - moveEvent.clientY);
-      try { localStorage.setItem('vt.bottomHeight', String(height)); } catch (_) { /* Optional. */ }
-    };
-    splitter.addEventListener('pointermove', move);
-    splitter.addEventListener('pointerup', () => splitter.removeEventListener('pointermove', move), { once: true });
-  });
 
   setMode('symbols');
 
@@ -4709,7 +3681,7 @@
       if (latexChanged) {
         await setDocumentLatex(state.latex);
         codeArea.value = state.latex;
-        resetHistory(); // A document opened or replaced from outside starts a new history.
+        resetHistory(); // A document opened from outside starts a new history.
       }
       applyPresentation();
       scheduleValidation();
@@ -4723,9 +3695,9 @@
       if (name === 'showShortcuts') { showShortcuts(); return true; }
       if (name === 'symbols' || name === 'code') return setMode(name, { focus: true });
       if (!COMMANDS[name]) throw new Error(`Unknown command: ${name}`);
-      return COMMANDS[name]();
+      return COMMANDS[name].run();
     },
-    runShortcut(combo) { return runShortcut(combo); },
+    runShortcut,
     setTheme: mode => setTheme(mode),
     selectionLatex,
     copyLatex,
@@ -4734,7 +3706,7 @@
     toast,
     async exportSVG(snapshot) {
       await ready;
-      const result = await queueRender(normalizedState(snapshot || {}));
+      const result = await VTRender.render(normalizedState(snapshot || {}));
       if (!result.valid) throw new Error(result.error);
       return { svg: result.svg, width: result.width, height: result.height, mathml: result.mathml };
     },

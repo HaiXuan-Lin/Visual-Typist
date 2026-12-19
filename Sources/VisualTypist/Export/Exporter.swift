@@ -34,20 +34,20 @@ struct Exporter {
     let bridge: EditorBridge
 
     func data(_ format: ExportFormat, document: EquationDocument, scale: Double) async throws -> Data {
-        if format == .latex { return Data(document.standaloneTeX().utf8) }
-        let rendered = try await bridge.render(document)
+        let transparent = document.transparentBackground
         switch format {
-        case .svg:
-            return Data(svg(rendered, transparent: document.transparentBackground).utf8)
-        case .mathml:
-            guard !rendered.mathml.isEmpty else { throw EditorError.message("MathML is unavailable for this equation.") }
-            return Data(rendered.mathml.utf8)
-        case .png:
-            return try await png(rendered, transparent: document.transparentBackground, scale: scale)
-        case .pdf:
-            return try await PDFRenderer().render(rendered, transparent: document.transparentBackground)
         case .latex:
             return Data(document.standaloneTeX().utf8)
+        case .svg:
+            return Data(svg(try await bridge.render(document), transparent: transparent).utf8)
+        case .mathml:
+            let mathml = try await bridge.render(document).mathml
+            guard !mathml.isEmpty else { throw EditorError.message("MathML is unavailable for this equation.") }
+            return Data(mathml.utf8)
+        case .png:
+            return try await png(bridge.render(document), transparent: transparent, scale: scale)
+        case .pdf:
+            return try await PDFRenderer().render(bridge.render(document), transparent: transparent)
         }
     }
 
@@ -125,18 +125,16 @@ private final class PDFRenderer: NSObject, WKNavigationDelegate {
         return try await view.pdf(configuration: configurationPDF)
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
+    private func finish(_ error: Error?) {
+        if let error { continuation?.resume(throwing: error) } else { continuation?.resume() }
         continuation = nil
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
-    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(nil) }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(error) }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
-        continuation = nil
+        finish(error)
     }
 }

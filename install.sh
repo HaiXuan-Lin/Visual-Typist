@@ -11,6 +11,7 @@ set -euo pipefail
 
 readonly APP_NAME="Visual Typist"
 readonly EXECUTABLE="VisualTypist"
+readonly BUNDLE_ID="io.github.visualtypist.VisualTypist"
 readonly DEST_DIR="/Applications"
 readonly LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -46,7 +47,7 @@ as_needed() {
 quit_running_app() {
   pgrep -x "$EXECUTABLE" >/dev/null 2>&1 || return 0
   echo "$APP_NAME is running; quitting it (you will be asked to save unsaved work)…"
-  osascript -e "tell application id \"io.github.visualtypist.VisualTypist\" to quit" >/dev/null 2>&1 || true
+  osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
   for _ in {1..30}; do
     pgrep -x "$EXECUTABLE" >/dev/null 2>&1 || return 0
     sleep 1
@@ -61,7 +62,9 @@ if $uninstall; then
   quit_running_app
   as_needed rm -rf "$target"
   echo "Removed $target"
-  echo "Your shortcuts remain in ~/Library/Application Support/Visual Typist."
+  echo "Your settings remain: shortcuts in ~/Library/Application Support/$APP_NAME, the theme and the"
+  echo "remembered command candidates in the defaults ($BUNDLE_ID). To remove them too:"
+  echo "  rm -rf ~/Library/Application\\ Support/$(printf %q "$APP_NAME") && defaults delete $BUNDLE_ID"
   exit 0
 fi
 
@@ -89,4 +92,4 @@ as_needed xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
 "$LSREGISTER" -f "$target" >/dev/null 2>&1 || true
 echo "Installed $APP_NAME $(defaults read "$target/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)."
 
-if $open_after; then open "$target"; fi
+if $open_after; then open "$target"; else echo "Open it from $DEST_DIR, or with: open -a \"$APP_NAME\""; fi

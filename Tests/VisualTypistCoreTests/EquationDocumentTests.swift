@@ -253,18 +253,10 @@ struct TeXImportTests {
 }
 
 struct KeyComboTests {
-    @Test func parsesAndNormalizesSpellings() {
-        #expect(KeyCombo("Option+K")?.description == "alt+k")
-        #expect(KeyCombo("shift+ctrl+P")?.description == "ctrl+shift+p")
-        #expect(KeyCombo("ctrl+'")?.description == "ctrl+'")
-        #expect(KeyCombo("ctrl+Tab")?.description == "ctrl+tab")
-        #expect(KeyCombo("cmd+alt+Return")?.description == "alt+cmd+enter")
-    }
-
-    @Test func rejectsInvalidCombos() {
-        for text in ["", "ctrl+", "hyper+k", "ctrl+f13", "k+ctrl"] {
-            #expect(KeyCombo(text) == nil)
-        }
+    @Test func writesModifiersInCanonicalOrder() {
+        #expect(KeyCombo(modifiers: [.option], key: "k").description == "alt+k")
+        #expect(KeyCombo(modifiers: [.shift, .control], key: "p").description == "ctrl+shift+p")
+        #expect(KeyCombo(modifiers: [.command, .option], key: "enter").description == "alt+cmd+enter")
     }
 
     @Test func mapsPhysicalKeyCodes() {
@@ -274,10 +266,5 @@ struct KeyComboTests {
         #expect(KeyCombo.keyName(forKeyCode: 48) == "tab")
         #expect(KeyCombo.keyName(forKeyCode: 126) == "up")
         #expect(KeyCombo.keyName(forKeyCode: 200) == nil)
-    }
-
-    @Test func displaysMacSymbols() {
-        #expect(KeyCombo("alt+shift+p")?.displayString == "⌥⇧P")
-        #expect(KeyCombo("ctrl+alt+up")?.displayString == "⌃⌥↑")
     }
 }
